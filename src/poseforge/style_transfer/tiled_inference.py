@@ -267,6 +267,199 @@ def stylize_frame_tiled(
     return output
 
 
+def stylize_frame_tiled_stacked(
+    inference_pipeline: InferencePipeline,
+    stacked_frame: np.ndarray,
+    patch_batch_size: int,
+    weight_type: str = "uniform",
+    y_phase: int = 0,
+    x_phase: int = 0,
+) -> np.ndarray:
+    """Tiled style transfer on a multi-channel (pre-stacked) frame.
+
+    This is the multi-buffer counterpart of :func:`stylize_frame_tiled`. It is
+    identical in tiling geometry (same 50% overlap grid, mirrored borders, and
+    weighted blending) but accepts an input frame with an arbitrary number of
+    channels — the stacked buffers ``[image, shading, depth, normals,
+    segmentation]`` the multiprior generator was trained on. Because more than
+    four channels cannot pass through ``PIL``, tiles are kept as numpy arrays and
+    fed to :meth:`InferencePipeline.infer_stacked_array` instead of the PIL path.
+
+    The output keeps ``output_nc`` channels (3 for the translated image), so the
+    blending and return value match the single-image path exactly.
+    """
+    if stacked_frame.ndim != 3:
+        raise ValueError(
+            f"Expected stacked_frame with shape (H, W, C), got {stacked_frame.shape}"
+        )
+    if stacked_frame.shape[-1] != inference_pipeline.input_nc:
+        raise ValueError(
+            f"stacked_frame has {stacked_frame.shape[-1]} channels but the model "
+            f"was built with input_nc={inference_pipeline.input_nc}"
+        )
+    if patch_batch_size <= 0:
+        raise ValueError(f"patch_batch_size must be > 0, got {patch_batch_size}")
+
+    height, width, channels = stacked_frame.shape
+    tile_size = inference_pipeline.image_side_length
+    weight_type = _normalize_weight_type(weight_type)
+    specs = _tile_specs(height, width, tile_size, y_phase=y_phase, x_phase=x_phase)
+    weight_map = _make_tile_weight_map(tile_size, tile_size, weight_type)
+
+    # Extract every tile as a numpy array (mirrored at the borders), stacking the
+    # multi-channel tiles into one batch array for the generator.
+    tiles = np.empty(
+        (len(specs), tile_size, tile_size, channels), dtype=stacked_frame.dtype
+    )
+    for tile_index, (y, x, _patch_h, _patch_w) in enumerate(specs):
+        tiles[tile_index] = _extract_mirrored_tile(stacked_frame, y, x, tile_size)
+
+    out_sum: np.ndarray | None = None
+    out_count = np.zeros((height, width, 1), dtype=np.float32)
+
+    for i in range(0, len(specs), patch_batch_size):
+        batch_specs = specs[i : i + patch_batch_size]
+        batch_tiles = tiles[i : i + patch_batch_size]
+        batch_out = inference_pipeline.infer_stacked_array(batch_tiles)
+
+        if out_sum is None:
+            out_channels = batch_out.shape[-1]
+            out_sum = np.zeros((height, width, out_channels), dtype=np.float32)
+
+        for j, (y, x, _patch_h, _patch_w) in enumerate(batch_specs):
+            out_patch = batch_out[j].astype(np.float32)
+            y0 = max(0, y)
+            x0 = max(0, x)
+            y1 = min(height, y + tile_size)
+            x1 = min(width, x + tile_size)
+
+            tile_y0 = y0 - y
+            tile_x0 = x0 - x
+            tile_y1 = tile_y0 + (y1 - y0)
+            tile_x1 = tile_x0 + (x1 - x0)
+
+            tile_weights = weight_map[tile_y0:tile_y1, tile_x0:tile_x1]
+            out_sum[y0:y1, x0:x1] += out_patch[tile_y0:tile_y1, tile_x0:tile_x1] * tile_weights
+            out_count[y0:y1, x0:x1] += tile_weights
+
+    assert out_sum is not None
+    output = np.zeros_like(out_sum, dtype=np.float32)
+    valid_locations = out_count > 0
+    np.divide(out_sum, out_count, out=output, where=valid_locations)
+    return output.clip(0, 255).astype(np.uint8)
+
+
+def process_multiprior_simulation_tiled(
+    inference_pipeline: InferencePipeline,
+    buffer_video_paths: list[Path],
+    output_video_path: Path,
+    weight_type: str,
+    randomize_seams: bool,
+    seed: int | None,
+    patch_batch_size: int,
+    progress_bar: bool = True,
+    clear_memory_cache_after: bool = True,
+    no_override: bool = False,
+) -> None:
+    """Run tiled style transfer over a simulation represented by several buffers.
+
+    ``buffer_video_paths`` lists the per-subsegment buffer videos in the exact
+    canonical channel order the generator was trained on (image first, then the
+    geometric priors). Every buffer is read as 3-channel RGB and concatenated
+    along the channel axis to form the ``input_nc``-channel generator input; for
+    the image-only conditions this is simply a single grayscale video and the
+    result matches :func:`process_simulation_tiled` numerically.
+
+    Unlike :func:`process_simulation_tiled`, ``patch_batch_size`` must be given
+    explicitly: the automatic batch-size probe relies on the PIL ``infer`` path,
+    which cannot represent more than four channels.
+
+    If ``no_override`` is True and the output already exists, nothing is done.
+    """
+    if no_override and output_video_path.is_file():
+        logging.info(
+            f"Output already exists, skipping (no_override=True): {output_video_path}"
+        )
+        return
+
+    if patch_batch_size is None or patch_batch_size <= 0:
+        raise ValueError(
+            "process_multiprior_simulation_tiled requires an explicit positive "
+            "patch_batch_size (automatic detection uses the PIL path, which does "
+            "not support more than four channels)."
+        )
+
+    if not buffer_video_paths:
+        raise ValueError("buffer_video_paths must list at least one buffer video.")
+
+    # Decode every buffer video once. Each is 3-channel RGB.
+    buffer_frames: list[list[np.ndarray]] = []
+    fps: float | None = None
+    for buffer_video_path in buffer_video_paths:
+        frames, this_fps = read_frames_from_video(buffer_video_path)
+        if len(frames) == 0:
+            raise RuntimeError(f"Buffer video has no frames: {buffer_video_path}")
+        buffer_frames.append(frames)
+        if fps is None:
+            fps = this_fps
+
+    frame_counts = [len(frames) for frames in buffer_frames]
+    num_frames = min(frame_counts)
+    if len(set(frame_counts)) != 1:
+        logging.warning(
+            f"Buffer videos have differing frame counts {frame_counts} for "
+            f"{output_video_path.name}; capping to the shortest ({num_frames})."
+        )
+
+    total_channels = sum(frames[0].shape[-1] for frames in buffer_frames)
+    if total_channels != inference_pipeline.input_nc:
+        raise ValueError(
+            f"Stacked buffers have {total_channels} channels but the model was "
+            f"built with input_nc={inference_pipeline.input_nc}. Buffer videos: "
+            f"{[p.name for p in buffer_video_paths]}"
+        )
+
+    if randomize_seams:
+        print("USING RANDOMIZED SEAMS WITH SEED", seed)
+        rng = np.random.RandomState(seed)
+        tile_size = inference_pipeline.image_side_length
+        stride = tile_size // 2
+    else:
+        rng = None
+        stride = None
+
+    output_frames = []
+    for i in trange(num_frames, disable=not progress_bar):
+        if randomize_seams and rng is not None:
+            y_phase = rng.randint(0, stride)
+            x_phase = rng.randint(0, stride)
+        else:
+            y_phase = 0
+            x_phase = 0
+
+        stacked_frame = np.concatenate(
+            [buffer_frames[b][i] for b in range(len(buffer_frames))], axis=-1
+        )
+        frame_out = stylize_frame_tiled_stacked(
+            inference_pipeline,
+            stacked_frame,
+            patch_batch_size=patch_batch_size,
+            weight_type=weight_type,
+            y_phase=y_phase,
+            x_phase=x_phase,
+        )
+        output_frames.append(frame_out)
+
+    output_video_path.parent.mkdir(parents=True, exist_ok=True)
+    write_frames_to_video(output_video_path, output_frames, fps=fps)
+
+    del buffer_frames, output_frames
+    if clear_memory_cache_after:
+        clear_memory_cache()
+
+    logging.info(f"Saved tiled multiprior inference output to {output_video_path}")
+
+
 def process_simulation_tiled(
     inference_pipeline: InferencePipeline,
     input_video_path: Path,

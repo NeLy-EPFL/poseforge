@@ -1,0 +1,44 @@
+#!/bin/bash -l
+
+#SBATCH --job-name cqs_<<<NAME>>>
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 12:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output <<<STDOUT_STDERR_FILE>>>
+
+echo "Hello from $(hostname)"
+
+# Set up environment and package
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+# Define paths
+project_root="/home/$USER/poseforge"
+inference_script_path="scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+
+cd $project_root
+
+echo "Start multiprior tiled inference at $(date)"
+
+python -u $inference_script_path \
+    --checkpoint-path <<<CHECKPOINT_PATH>>> \
+    --simulations-basedir <<<SIMULATIONS_BASEDIR>>> \
+    --output-basedir <<<OUTPUT_BASEDIR>>> \
+    --num-random-simulations <<<NUM_RANDOM_SIMULATIONS>>> \
+    --selection-seed <<<SELECTION_SEED>>> \
+    --manifest-path <<<MANIFEST_PATH>>> \
+    --weight-type cosine \
+    --randomize-seams \
+    --seed <<<SEAM_SEED>>> \
+    --device cuda \
+    --patch-batch-size 1024 \
+    --no-override \
+    --verbose
+
+echo "Multiprior tiled inference ends at $(date)"

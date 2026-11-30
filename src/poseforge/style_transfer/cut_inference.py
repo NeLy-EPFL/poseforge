@@ -88,6 +88,7 @@ class InferencePipeline:
             self.opt.gpu_ids = []
         self.model = CUTModel(self.opt)
         self.input_nc = input_nc
+        self.output_nc = output_nc
         self.image_side_length = image_side_length
         self._is_model_initialized = False
         self.netG_ckpt_path = netG_ckpt_path
@@ -128,6 +129,69 @@ class InferencePipeline:
 
         # Permute to (batch_size, height, width, channels) as expected by
         # non-torch libraries, and convert to uint8 numpy arrays
+        output_images = output_images.permute(0, 2, 3, 1)
+        output_images = output_images.detach().cpu().numpy()
+        output_images = (output_images * 255).clip(0, 255).astype(np.uint8)
+        return output_images
+
+    def infer_stacked_array(self, stacked_frames: np.ndarray) -> np.ndarray:
+        """Translate pre-stacked multi-channel frames directly, bypassing PIL.
+
+        This mirrors :meth:`infer` but accepts frames whose channel count equals
+        ``self.input_nc``, which may exceed three (for example the 15-channel
+        multiprior stack ``[image, shading, depth, normals, segmentation]``).
+        The PIL-based :meth:`infer` cannot represent more than four channels, so
+        the stacked path converts to a tensor and normalizes manually. The
+        normalization is the exact equivalent of the ``ToTensor`` +
+        ``Normalize(0.5, 0.5)`` that ``get_transform`` applies per buffer during
+        training when the preprocessing performs no resizing (as is the case for
+        tiled inference, where every tile is already ``image_side_length`` wide).
+
+        Denormalization of the output is also done manually (``x * 0.5 + 0.5``)
+        rather than through ``self._denormalize_transform``, because the stored
+        transform is sized for ``input_nc`` channels while the generator output
+        has ``output_nc`` channels; these differ whenever geometric priors are
+        stacked onto the input.
+
+        Args:
+            stacked_frames (np.ndarray): ``(batch, height, width, channels)``
+                uint8 array with ``channels == self.input_nc``. Each consecutive
+                three-channel block is one buffer, already in ``[0, 255]`` and in
+                the same canonical order the model was trained with.
+
+        Returns:
+            np.ndarray: ``(batch, height, width, output_nc)`` uint8 array of
+                translated frames.
+        """
+        if stacked_frames.ndim != 4:
+            raise ValueError(
+                "stacked_frames must be (batch, height, width, channels), got "
+                f"shape {stacked_frames.shape}"
+            )
+        if stacked_frames.shape[-1] != self.input_nc:
+            raise ValueError(
+                f"stacked_frames has {stacked_frames.shape[-1]} channels but the "
+                f"model was built with input_nc={self.input_nc}"
+            )
+
+        input_tensor = (
+            torch.from_numpy(np.ascontiguousarray(stacked_frames))
+            .to(self.device)
+            .permute(0, 3, 1, 2)
+            .float()
+            .div_(255.0)
+            .sub_(0.5)
+            .div_(0.5)
+        )
+
+        # Data-dependent model initialization (and weight loading) on first call.
+        if not self._is_model_initialized:
+            self._initialize_model(input_tensor)
+
+        with torch.no_grad():
+            output_images = self.model.netG(input_tensor)
+            output_images = output_images.mul(0.5).add(0.5)
+
         output_images = output_images.permute(0, 2, 3, 1)
         output_images = output_images.detach().cpu().numpy()
         output_images = (output_images * 255).clip(0, 255).astype(np.uint8)
