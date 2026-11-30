@@ -1,26 +1,31 @@
 # Per-body-part style-transfer models (2026-11-30)
 
 Five specialised CUT models — `head`, `thorax`, `abdomen`, `wings`, `legs` —
-each trained on crops centered on its body part, with a short full-image warmup
-then native part-centered crops. Batch 16, ~1 day each.
+each trained on native crops centered on its body part. Batch 16, ~1 day each.
 
 Each model reuses `--foreground_crop` with `--a_mask_dirname trainA_<part>_mask`
-so every crop centers on that part, and `--foreground_crop_start_epoch 10` runs
-a 10-epoch full-image curriculum first.
+so every crop centers on that part. Whole-frame vs crop follows the standard
+curriculum (`--curriculum_full_image_*`: 100% whole frame for 5 epochs, then
+cosine decay to a 5% floor reached 10 epochs before the LR anneal, held after);
+`--foreground_crop_start_epoch 0` means part crops are available from the first
+epoch.
 
-## Body-part grouping (validated, from the real trainA segmentation)
+## Body-part grouping (validated against the real simulation h5)
 
-Built from `postprocessed/segmentation_labels` body ids (0 = background):
+The segmentation integer is the geom index (0 = background, 1 = ground_plane,
+2 = c_thorax, …); groups are derived from geom **names**, not fixed ranges, so a
+model rebuild cannot misroute parts:
 
-| Part | Body ids | Segments |
-|------|----------|----------|
-| head | 2–12 | head, rostrum, haustellum, eyes, antennae (pedicel/funiculus/arista) |
-| thorax | 1, 20, 21 | c_thorax + left/right halteres |
-| abdomen | 13–17 | c_abdomen12/3/4/5/6 |
-| wings | 18, 19 | left/right wing |
-| legs | 22–69 | all coxa / trochanterfemur / tibia / tarsus1–5 across 6 legs |
+| Part | Seg labels | Segments |
+|------|-----------|----------|
+| head | 3–13 | c_head, rostrum, haustellum, eyes, antennae (pedicel/funiculus/arista) |
+| thorax | 2, 21, 22 | c_thorax + left/right halteres |
+| abdomen | 14–18 | c_abdomen12/3/4/5/6 |
+| wings | 19, 20 | left/right wing |
+| legs | 23–70 | all coxa / trochanterfemur / tibia / tarsus1–5 across 6 legs |
 
-Defined in `BODYPART_ID_GROUPS` in `extract_dataset.py`.
+Defined by `_bodypart_of_geom` / `resolve_bodypart_ids` in `extract_dataset.py`
+(the integer groups are resolved from each simulation h5's own label map).
 
 ## Step 1 — write the per-part masks (CPU job)
 

@@ -12,7 +12,7 @@
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
 #SBATCH --mem 92GB
-#SBATCH --time 72:00:00
+#SBATCH --time 36:00:00
 #SBATCH --partition=h100
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
@@ -50,14 +50,29 @@ PREPROCESS="resize"          # warmup: whole frame -> 256 (easy global stage)
 LOAD_SIZE=256
 CROP_SIZE=256
 FG_PERIPHERY_POWER=1.0       # mild bias toward legs / periphery
-FG_START_EPOCH=10            # full-image warmup length before crops kick in
+FG_START_EPOCH=0             # crops available from epoch 0; the curriculum below
+                             # (not a hard warmup) governs the whole-frame share.
 
-# Optimization / schedule
+# Curriculum (STANDARD for field-of-view crops): each sample takes the whole
+# frame (resize, no mask) with a probability held at START for the first WARMUP
+# epochs, then cosine-decaying to the END floor by DECAY_EPOCHS and held there;
+# otherwise a foreground crop. Early training is mostly whole flies (easy global
+# style), late training mostly zoomed crops (hard fine texture), with a nonzero
+# whole-frame floor as a global-consistency regularizer. The floor is reached 10
+# epochs BEFORE the LR anneal begins (at N_EPOCHS), so the input distribution is
+# fixed before and throughout the anneal -- data and LR never move at once.
+CURRICULUM_START_PROB=1.0     # pure whole-frame warmup level
+CURRICULUM_END_PROB=0.05      # whole-frame floor (global-consistency regularizer)
+CURRICULUM_WARMUP_EPOCHS=5    # epochs held at 100% whole frame
+CURRICULUM_DECAY_EPOCHS=150   # floor reached here (N_EPOCHS - 10), held afterwards
+CURRICULUM_DECAY_TYPE="cosine"
+
+# Optimization / schedule (36h budget: 200 epochs = 160 flat + 40 LR anneal)
 BATCH_SIZE=16
 LR=0.001
 START_EPOCH="latest"
-N_EPOCHS=150
-N_EPOCHS_DECAY=250
+N_EPOCHS=160
+N_EPOCHS_DECAY=40
 
 CUT_MODE="CUT"
 SAVE_EPOCH_FREQ=5
@@ -100,6 +115,11 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --foreground_crop \
     --foreground_periphery_power "$FG_PERIPHERY_POWER" \
     --foreground_crop_start_epoch "$FG_START_EPOCH" \
+    --curriculum_full_image_start_prob "$CURRICULUM_START_PROB" \
+    --curriculum_full_image_end_prob "$CURRICULUM_END_PROB" \
+    --curriculum_full_image_warmup_epochs "$CURRICULUM_WARMUP_EPOCHS" \
+    --curriculum_full_image_decay_epochs "$CURRICULUM_DECAY_EPOCHS" \
+    --curriculum_decay_type "$CURRICULUM_DECAY_TYPE" \
     --lr_policy "$LR_POLICY"
 
 echo "Training ends at $(date)"

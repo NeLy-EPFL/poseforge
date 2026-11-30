@@ -3,12 +3,22 @@
 Apply "focus on the fly, especially the legs" at each stage where CUT handles
 space, one knob per arm.
 
+All arms run the standard field-of-view **curriculum**: each sample takes the
+whole frame (resize, no mask) with a probability held at 100% for the first 5
+epochs, then cosine-decaying to a 5% floor by epoch 150 and held there; otherwise
+a foreground crop — early training is mostly whole flies (easy global style),
+late training mostly zoomed crops. The floor is reached 10 epochs before the LR
+anneal begins, so the input distribution is fixed before and throughout the
+anneal (data and LR never move at once). All arms: batch 16, 36h, 200 epochs
+(160 flat + 40 LR anneal).
+
 ## Stage 1 — input crop  (`stage1_crop_control.run`, runnable)
 `--foreground_crop` samples the A crop center from the A silhouette mask;
 `--foreground_periphery_power` biases toward peripheral thin structures (legs).
 Domain B is center-cropped (its fly is frame-centered) so the two crop
-distributions stay comparable. `--foreground_crop_start_epoch` runs a full-image
-warmup first.
+distributions stay comparable. Whole-frame vs crop is governed by the curriculum
+above (`--curriculum_full_image_*`); `--foreground_crop_start_epoch 0` means crops
+are available from the first epoch (no separate hard warmup).
 
 ## Stage 2 — discriminator patches  (`stage2_disc.run`)
 The discriminator is a 70×70 PatchGAN (`netD=basic`): it scores a grid of ~70×70

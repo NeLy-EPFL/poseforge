@@ -63,19 +63,29 @@ LR_POLICY="linear"
 PART_MASK_DIRNAME="trainA_${PART}_mask"   # per-part mask dir under <dataroot>
 # Legs are thin + peripheral -> stronger periphery weighting; compact parts flat.
 if [ "$PART" = "legs" ]; then PERIPHERY_POWER=3.0; else PERIPHERY_POWER=0.0; fi
-FG_START_EPOCH=10                         # full-image warmup length (epochs)
+FG_START_EPOCH=0                          # crops from epoch 0; the curriculum
+                                          # below governs the whole-frame share.
+
+# Curriculum (STANDARD for field-of-view crops): whole-frame (resize, no mask)
+# probability cosine-decays from START to END over the schedule; otherwise a
+# part-centered crop. Keeps a global whole-fly view early and a nonzero floor.
+CURRICULUM_START_PROB=1.0     # pure whole-frame warmup level
+CURRICULUM_END_PROB=0.05      # whole-frame floor (global-consistency regularizer)
+CURRICULUM_WARMUP_EPOCHS=5    # epochs held at 100% whole frame
+CURRICULUM_DECAY_EPOCHS=80    # floor reached here (N_EPOCHS - 10), held afterwards
+CURRICULUM_DECAY_TYPE="cosine"
 
 # Warmup preprocess = whole frame resized to 256 (easy global stage).
 PREPROCESS="resize"
 LOAD_SIZE=256
 CROP_SIZE=256
 
-# Optimization / schedule (~1 day; easier task than the full-body model)
+# Optimization / schedule (~1 day; 130 epochs = 90 flat + 40 LR anneal)
 BATCH_SIZE=16
 LR=0.001
 START_EPOCH="latest"
-N_EPOCHS=40
-N_EPOCHS_DECAY=60
+N_EPOCHS=90
+N_EPOCHS_DECAY=40
 
 CUT_MODE="CUT"
 SAVE_EPOCH_FREQ=5
@@ -119,6 +129,11 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --a_mask_dirname "$PART_MASK_DIRNAME" \
     --foreground_periphery_power "$PERIPHERY_POWER" \
     --foreground_crop_start_epoch "$FG_START_EPOCH" \
+    --curriculum_full_image_start_prob "$CURRICULUM_START_PROB" \
+    --curriculum_full_image_end_prob "$CURRICULUM_END_PROB" \
+    --curriculum_full_image_warmup_epochs "$CURRICULUM_WARMUP_EPOCHS" \
+    --curriculum_full_image_decay_epochs "$CURRICULUM_DECAY_EPOCHS" \
+    --curriculum_decay_type "$CURRICULUM_DECAY_TYPE" \
     --lr_policy "$LR_POLICY"
 
 echo "Training ends at $(date)"
