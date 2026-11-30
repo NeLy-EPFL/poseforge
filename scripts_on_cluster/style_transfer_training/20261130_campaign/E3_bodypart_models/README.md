@@ -22,22 +22,22 @@ Built from `postprocessed/segmentation_labels` body ids (0 = background):
 
 Defined in `BODYPART_ID_GROUPS` in `extract_dataset.py`.
 
-## Step 1 — write the per-part masks
+## Step 1 — write the per-part masks (CPU job)
 
-Add per-part masks to the **existing** dataset without re-decoding videos
-(fast — masks come from the h5 only). Use the SAME `--random-seed` and frame
-counts as the original extraction so the same frames are selected and masks line
-up by basename:
+Add per-part masks to the **existing** dataset without re-decoding videos. It is
+filename-driven: it reads the existing domain-A image names and writes masks for
+exactly those frames from the simulation h5, so masks are guaranteed aligned to
+the images on disk (a wrong rendering dir fails loudly, never silently
+misaligns).
 
 ```bash
-python -m poseforge.style_transfer.scripts.extract_dataset \
-    --output-dir <dataroot> \
-    --bodypart-masks-only
+sbatch ../mask_prep/extract_bodypart_masks.run
 ```
 
-This writes `trainA_<part>_mask/` and `testA_<part>_mask/` for all five parts.
-(Drop `--bodypart-masks-only` and use `--write-bodypart-masks` to emit them
-during a full re-extraction instead.)
+Set `NMF_RENDERING_DIR` in that script to the same renderings tree this dataset
+was extracted from. It writes `trainA_<part>_mask/` and `testA_<part>_mask/` for
+all five parts. (For a full re-extraction instead, pass `--write-bodypart-masks`
+to `extract_dataset.py`.)
 
 ## Step 2 — train (once masks exist)
 

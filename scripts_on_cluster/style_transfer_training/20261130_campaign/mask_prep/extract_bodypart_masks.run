@@ -1,0 +1,52 @@
+#!/bin/bash -l
+
+# CPU job: add per-body-part masks (trainA_<part>_mask/, testA_<part>_mask/) to
+# an ALREADY-extracted dataset for the per-body-part models (E3).
+#
+# Filename-driven: it reads the existing domain-A image names, recovers each
+# (trial, segment, subsegment, frame), and writes the per-part masks for exactly
+# those frames from the simulation h5 -- no video decode, no frame reselection,
+# so masks are guaranteed aligned to the images on disk. A wrong
+# NMF_RENDERING_DIR fails loudly (missing h5 -> warning + skip), it cannot
+# silently misalign.
+
+#SBATCH --job-name st_bodypart_masks
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 10
+#SBATCH --mem 65GB
+#SBATCH --time 3:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/mask_prep/output_%x_%j.log
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+PROJECT_ROOT="/home/$USER/poseforge"
+cd "$PROJECT_ROOT"
+
+# The already-extracted dataset (same as the E1/E3 DATASET_PATH).
+DATASET_DIR="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+# Directory of NeuroMechFly renderings that holds the per-subsegment
+# processed_simulation_data.h5 files. MUST be the SAME tree this dataset was
+# extracted from, so trial/segment/subsegment in the image names resolve to the
+# right h5. (extract_dataset.py default is /scratch/$USER/poseforge/data/bulk_data.)
+NMF_RENDERING_DIR="/scratch/$USER/poseforge/data/bulk_data"
+NUM_WORKERS=$SLURM_CPUS_PER_TASK
+
+echo "Adding per-part masks at $(date)"
+echo "  dataset:        $DATASET_DIR"
+echo "  nmf renderings: $NMF_RENDERING_DIR"
+
+python -u src/poseforge/style_transfer/scripts/extract_dataset.py \
+    --output-dir "$DATASET_DIR" \
+    --nmf-rendering-dir "$NMF_RENDERING_DIR" \
+    --num-workers "$NUM_WORKERS" \
+    --bodypart-masks-only
+
+echo "Done at $(date). Spot-check trainA_legs_mask/ vs trainA_head_mask/ before training."

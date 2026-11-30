@@ -1,4 +1,5 @@
 import os
+import re
 import h5py
 import numpy as np
 import pandas as pd
@@ -154,11 +155,21 @@ def _write_bodypart_masks(seg: np.ndarray, output_dir: Path, stem: str) -> None:
         imageio.imwrite(part_dir / f"{stem}.png", part_mask)
 
 
+# Pattern for an extracted domain-A image stem:
+#   "{trial}_{segment_NNN}_{subsegment_NNN}_frame_{NNNNNN}"
+# used to recover (trial, segment, subsegment, frame_idx) from an existing
+# image so per-part masks can be added in strict alignment with that image
+# (no frame reselection).
+_NMF_STEM_RE = re.compile(
+    r"^(?P<trial>.+)_(?P<segment>segment_\d+)_(?P<subsegment>subsegment_\d+)"
+    r"_frame_(?P<frame_idx>\d+)$"
+)
+
+
 def _extract_one_nmf_video(
     video_path: Path,
     specs: list[tuple[int, Path]],
     write_bodypart_masks: bool = False,
-    bodypart_masks_only: bool = False,
 ) -> tuple[int, int]:
     """Extract every selected frame (and mask) for a single NMF video.
 
@@ -166,22 +177,12 @@ def _extract_one_nmf_video(
     other videos. Returns (num_pairs_written, num_pairs_skipped). A "pair" is
     an aligned (image, mask) -- if we cannot produce one, we write neither,
     so the dataset class can safely assume that every entry in trainA/ has a
-    matching entry in trainA_mask/.
-
-    write_bodypart_masks also writes one per-part mask directory
-    (trainA_<part>_mask/) per BODYPART_ID_GROUPS group. bodypart_masks_only
-    writes ONLY those per-part masks -- the jpg image and the binary silhouette
-    are left untouched and the video is not decoded -- so per-part masks can be
-    added to an already-extracted dataset cheaply; it implies
-    write_bodypart_masks.
+    matching entry in trainA_mask/. write_bodypart_masks also writes one
+    per-part mask directory (trainA_<part>_mask/) per BODYPART_ID_GROUPS group.
     """
-    write_bodypart_masks = write_bodypart_masks or bodypart_masks_only
-
     frame_indices = [frame_idx for frame_idx, _ in specs]
-    frames_dict: dict[int, np.ndarray] = {}
-    if not bodypart_masks_only:
-        frames, fps = read_frames_from_video(video_path, frame_indices)
-        frames_dict = {idx: frame for idx, frame in zip(frame_indices, frames)}
+    frames, fps = read_frames_from_video(video_path, frame_indices)
+    frames_dict = {idx: frame for idx, frame in zip(frame_indices, frames)}
 
     # Load the per-pixel segmentation labels from the simulation h5 once per
     # video. "postprocessed/segmentation_labels" is integer-labelled with
@@ -226,14 +227,13 @@ def _extract_one_nmf_video(
         stem = f"{trial}_{segment_id}_{subsegment_id}_frame_{frame_idx:06d}"
         seg = segs_dict[frame_idx]
 
-        if not bodypart_masks_only:
-            output_dir.mkdir(parents=True, exist_ok=True)
-            imageio.imwrite(output_dir / f"{stem}.jpg", frames_dict[frame_idx])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        imageio.imwrite(output_dir / f"{stem}.jpg", frames_dict[frame_idx])
 
-            mask_dir = output_dir.parent / f"{output_dir.name}_mask"
-            mask_dir.mkdir(parents=True, exist_ok=True)
-            silhouette = (seg != 0).astype(np.uint8) * 255
-            imageio.imwrite(mask_dir / f"{stem}.png", silhouette)
+        mask_dir = output_dir.parent / f"{output_dir.name}_mask"
+        mask_dir.mkdir(parents=True, exist_ok=True)
+        silhouette = (seg != 0).astype(np.uint8) * 255
+        imageio.imwrite(mask_dir / f"{stem}.png", silhouette)
 
         if write_bodypart_masks:
             _write_bodypart_masks(seg, output_dir, stem)
@@ -242,11 +242,90 @@ def _extract_one_nmf_video(
     return num_written, num_skipped
 
 
+def _add_bodypart_masks_for_h5(
+    h5_path: Path, jobs: list[tuple[int, Path, str]]
+) -> int:
+    """Write per-part masks for every (frame_idx, image_dir, stem) of one h5."""
+    frame_indices = sorted({frame_idx for frame_idx, _, _ in jobs})
+    try:
+        with h5py.File(h5_path, "r") as h5_file:
+            seg_dataset = h5_file["postprocessed/segmentation_labels"]
+            segs = np.asarray(seg_dataset[frame_indices])
+    except (OSError, KeyError, IndexError, ValueError) as exc:
+        logging.warning(f"Failed to read {h5_path} ({exc}); skipping its frames.")
+        return 0
+    seg_by_idx = {frame_idx: seg for frame_idx, seg in zip(frame_indices, segs)}
+    num_written = 0
+    for frame_idx, image_dir, stem in jobs:
+        seg = seg_by_idx.get(frame_idx)
+        if seg is None:
+            continue
+        _write_bodypart_masks(seg, image_dir, stem)
+        num_written += 1
+    return num_written
+
+
+def add_bodypart_masks_to_dataset(
+    output_dir: Path, nmf_rendering_dir: Path, num_workers: int
+) -> None:
+    """Add per-part masks to an ALREADY-extracted dataset, in strict alignment.
+
+    Rather than reselecting frames (which would silently misalign if the video
+    pool changed), this reads the existing domain-A image filenames, recovers
+    each (trial, segment, subsegment, frame_idx), and writes the per-part masks
+    for exactly those frames. Only the simulation h5 is read -- no video decode.
+    """
+    jobs_by_h5: dict[Path, list[tuple[int, Path, str]]] = defaultdict(list)
+    total_images = 0
+    unparsed = 0
+    for split_name in ("trainA", "testA"):
+        image_dir = output_dir / split_name
+        if not image_dir.is_dir():
+            continue
+        for image_path in sorted(image_dir.glob("*.jpg")):
+            match = _NMF_STEM_RE.match(image_path.stem)
+            if match is None:
+                unparsed += 1
+                logging.warning(f"Could not parse stem, skipping: {image_path.name}")
+                continue
+            h5_path = (
+                nmf_rendering_dir
+                / match["trial"]
+                / match["segment"]
+                / match["subsegment"]
+                / "processed_simulation_data.h5"
+            )
+            jobs_by_h5[h5_path].append(
+                (int(match["frame_idx"]), image_dir, image_path.stem)
+            )
+            total_images += 1
+
+    if total_images == 0:
+        raise FileNotFoundError(
+            f"No parseable domain-A images under {output_dir}/trainA or /testA."
+        )
+    print(
+        f"Writing per-part masks for {total_images} images across "
+        f"{len(jobs_by_h5)} simulation files "
+        f"(parts: {', '.join(BODYPART_ID_GROUPS)})..."
+    )
+    total_written = 0
+    with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        futures = [
+            executor.submit(_add_bodypart_masks_for_h5, h5_path, jobs)
+            for h5_path, jobs in jobs_by_h5.items()
+        ]
+        for future in tqdm(as_completed(futures), total=len(futures), disable=None):
+            total_written += future.result()
+    print(f"Wrote per-part masks for {total_written}/{total_images} images.")
+    if unparsed:
+        logging.warning(f"{unparsed} image name(s) did not match the expected stem.")
+
+
 def extract_nmf_simulation_frames_from_specs(
     frame_specs: list[tuple[Path, int, Path]],
     num_workers: int,
     write_bodypart_masks: bool = False,
-    bodypart_masks_only: bool = False,
 ):
     """Extract frames from NeuroMechFly simulation videos based on spec
     list (defined below).
@@ -256,10 +335,8 @@ def extract_nmf_simulation_frames_from_specs(
             containing (i) the video path, (ii) frame index, and (iii)
             directory under which the frame should be stored.
         num_workers (int): Number of worker processes to fan videos out to.
-        write_bodypart_masks (bool): Also write per-body-part masks.
-        bodypart_masks_only (bool): Only (re)write per-part masks; skip the
-            image and silhouette (fast path to add part masks to an existing
-            dataset). Implies write_bodypart_masks.
+        write_bodypart_masks (bool): Also write per-body-part masks alongside
+            each image and silhouette.
     """
     # Sort selected frames by video and frame idx within video
     specs_by_video = defaultdict(list)  # video_path -> list of (frame_idx, output_dir)
@@ -282,7 +359,6 @@ def extract_nmf_simulation_frames_from_specs(
                 video_path,
                 specs,
                 write_bodypart_masks,
-                bodypart_masks_only,
             )
             for video_path, specs in items
         ]
@@ -377,10 +453,10 @@ class Config:
     # Also write per-body-part masks (trainA_<part>_mask/) for domain A, used by
     # the per-body-part experiment (E3).
     write_bodypart_masks: bool = False
-    # Only (re)write per-part masks, skipping images + silhouettes and the video
-    # decode. Use the SAME random_seed and num_frames as the original extraction
-    # so the same frames are selected and the masks line up by basename. Implies
-    # write_bodypart_masks.
+    # Only (re)write per-part masks for an already-extracted dataset, derived
+    # from the existing domain-A image filenames (no video decode, no frame
+    # reselection -- masks are guaranteed aligned to the images on disk). Needs
+    # nmf_rendering_dir and output_dir to point at the existing dataset.
     bodypart_masks_only: bool = False
 
 
@@ -390,6 +466,12 @@ def main(config: Config):
     output_dir = config.output_dir
     video_filename = config.video_filename
     num_workers = config.num_workers
+
+    # Fast path: only add per-part masks to an already-extracted dataset,
+    # aligned to the images on disk. No frame selection or video decode.
+    if config.bodypart_masks_only:
+        add_bodypart_masks_to_dataset(output_dir, nmf_rendering_dir, num_workers)
+        return
 
     # Fix random state for reproducibility
     np.random.seed(config.random_seed)
@@ -473,14 +555,9 @@ def main(config: Config):
         nmf_specs,
         num_workers,
         write_bodypart_masks=config.write_bodypart_masks,
-        bodypart_masks_only=config.bodypart_masks_only,
     )
 
-    # Spotlight recordings. Skipped in bodypart_masks_only mode, which only
-    # (re)writes the domain-A per-part masks on an existing dataset.
-    if config.bodypart_masks_only:
-        print("bodypart_masks_only: skipping Spotlight (domain B) extraction.")
-        return
+    # Spotlight recordings
     spotlight_specs = []
     for dataset_type in ["train", "val"]:
         dataset_type_ = dataset_type_to_cut_dataset_type[dataset_type]

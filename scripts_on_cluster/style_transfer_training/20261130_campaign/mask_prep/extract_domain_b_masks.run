@@ -1,0 +1,42 @@
+#!/bin/bash -l
+
+# CPU job: precompute domain-B (real Spotlight) fly/background silhouette masks
+# for trainB and testB, so the discriminator-weighting / paired-crop arms (E1)
+# can read B-side masks instead of segmenting at train time.
+# Dark-field threshold segmentation (reuses dust.compute_fly_mask).
+
+#SBATCH --job-name st_domain_b_masks
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 10
+#SBATCH --mem 65GB
+#SBATCH --time 2:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/mask_prep/output_%x_%j.log
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+PROJECT_ROOT="/home/$USER/poseforge"
+cd "$PROJECT_ROOT"
+
+# Dataset whose trainB/testB get masks (must match the E1 DATASET_PATH).
+DATASET_DIR="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+NUM_WORKERS=$SLURM_CPUS_PER_TASK
+
+echo "Extracting domain-B masks at $(date) for $DATASET_DIR"
+
+for SPLIT in trainB testB; do
+    echo "=== $SPLIT ==="
+    python -u -m poseforge.style_transfer.scripts.extract_foreground_masks \
+        --input-dir  "$DATASET_DIR/$SPLIT" \
+        --output-dir "$DATASET_DIR/${SPLIT}_mask" \
+        --num-workers "$NUM_WORKERS"
+done
+
+echo "Done at $(date). Check ${DATASET_DIR}/trainB_mask/_preview_overlays/ before relying on the masks."
