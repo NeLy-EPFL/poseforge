@@ -1,0 +1,108 @@
+#!/bin/bash -l
+
+# E1 Spatial targeting -- ARM 2: crop control + DISCRIMINATOR-STAGE targeting.
+#
+# Single-knob change from stage1_crop_control: the 70x70 PatchGAN patches are
+# weighted by foreground so the adversarial signal focuses on the fly. Symmetric:
+# fake_B patches are weighted by the domain-A mask, real_B patches by the
+# domain-B mask. PREREQUISITE: domain-B masks (trainB_mask/, testB_mask/) from
+# mask_prep/extract_domain_b_masks.run.
+
+#SBATCH --job-name cut_e1_disc
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /work/upramdya/%u/poseforge/style_transfer/20261130_campaign/E1_spatial_targeting/outputs/%x_%j.out
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+PROJECT_ROOT="/home/$USER/poseforge"
+TRAINING_SCRIPT_PATH="src/poseforge/style_transfer/scripts/train_cut_model.py"
+DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+
+CAMPAIGN_TAG="20261130_campaign/E1_spatial_targeting"
+OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/${CAMPAIGN_TAG}"
+CHECKPOINT_BASEDIR="${OUTPUT_BASE}/checkpoints"
+LOG_BASEDIR="${OUTPUT_BASE}/logs"
+WANDB_BASEDIR="${OUTPUT_BASE}/wandb"
+OUT_BASEDIR="${OUTPUT_BASE}/outputs"
+
+RUN_NAME="$SLURM_JOB_NAME"
+
+# Architecture / loss (shared across all E1 arms)
+NGF=48
+NETG="stylegan2"
+LAMBDA_GAN=0.1
+LR_POLICY="linear"
+
+# Shared crop-stage recipe (identical to the control)
+PREPROCESS="resize"
+LOAD_SIZE=256
+CROP_SIZE=256
+FG_PERIPHERY_POWER=1.0
+FG_START_EPOCH=10
+
+# This arm's extra knob: background patch weight for the discriminator (<1).
+DISC_FG_WEIGHT=0.2
+
+BATCH_SIZE=16
+LR=0.001
+START_EPOCH="latest"
+N_EPOCHS=150
+N_EPOCHS_DECAY=250
+
+CUT_MODE="CUT"
+SAVE_EPOCH_FREQ=5
+NUM_THREADS=16
+PRINT_FREQ=100
+
+RUN_ID=$(date +"%Y%m%d_%H%M%S")
+BASE_RUN_NAME="${RUN_ID}_${RUN_NAME}"
+CHECKPOINT_DIR="${CHECKPOINT_BASEDIR}/${BASE_RUN_NAME}"
+LOG_DIR="${LOG_BASEDIR}/${BASE_RUN_NAME}"
+WANDB_DIR="${WANDB_BASEDIR}/${BASE_RUN_NAME}"
+mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "$WANDB_DIR" "$OUT_BASEDIR"
+export WANDB_DIR
+
+cd "$PROJECT_ROOT"
+echo "E1 ARM 2 (discriminator): disc background weight=$DISC_FG_WEIGHT, batch=$BATCH_SIZE"
+echo "Training starting at $(date)"
+
+python -u "$TRAINING_SCRIPT_PATH" \
+    --dataroot "$DATASET_PATH" \
+    --name "$BASE_RUN_NAME" \
+    --CUT_mode "$CUT_MODE" \
+    --checkpoints_dir "$CHECKPOINT_DIR" \
+    --tensorboard_log_dir "$LOG_DIR" \
+    --epoch "$START_EPOCH" \
+    --n_epochs "$N_EPOCHS" \
+    --n_epochs_decay "$N_EPOCHS_DECAY" \
+    --lr "$LR" \
+    --ngf "$NGF" \
+    --netG "$NETG" \
+    --batch_size "$BATCH_SIZE" \
+    --lambda_GAN "$LAMBDA_GAN" \
+    --save_epoch_freq "$SAVE_EPOCH_FREQ" \
+    --num_threads "$NUM_THREADS" \
+    --print_freq "$PRINT_FREQ" \
+    --preprocess "$PREPROCESS" \
+    --crop_size "$CROP_SIZE" \
+    --load_size "$LOAD_SIZE" \
+    --foreground_crop \
+    --foreground_periphery_power "$FG_PERIPHERY_POWER" \
+    --foreground_crop_start_epoch "$FG_START_EPOCH" \
+    --discriminator_foreground_weight "$DISC_FG_WEIGHT" \
+    --lr_policy "$LR_POLICY"
+
+echo "Training ends at $(date)"

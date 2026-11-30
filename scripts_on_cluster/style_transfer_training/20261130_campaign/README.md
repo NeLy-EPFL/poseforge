@@ -13,15 +13,15 @@ Three experiments, each isolating one axis. All runs use **batch size 16**.
 Same recipe everywhere; each arm adds exactly one targeting knob, so every arm
 is a single-knob change from the control.
 
-| Arm | Stage | Status |
+| Arm | Stage | Script |
 |-----|-------|--------|
-| 1 control | **crop**: foreground-biased crop, mild leg bias | ✅ runnable (`stage1_crop_control.run`) |
-| 2 | **discriminator**: 70×70 PatchGAN patches weighted by foreground (symmetric, A-mask on fake / B-mask on real) | ⏳ needs B-masks + loss change |
-| 3 | **NCE**: PatchNCE sampling weighted to foreground at shallow layers (0/4) — targets weak leg texture | ⏳ needs netF change |
-| (opt) | **paired crop**: pick A and B crop regions jointly from both masks | ⏳ needs B-masks in dataloader |
+| 1 control | **crop**: foreground-biased crop, mild leg bias | `stage1_crop_control.run` |
+| 2 | **discriminator**: 70×70 PatchGAN patches weighted by foreground (symmetric, A-mask on fake / B-mask on real) | `stage2_disc.run` |
+| 3 | **NCE**: PatchNCE sampling biased to foreground on the main term — targets weak leg texture | `stage3_nce.run` |
+| 4 | **paired crop**: place the B crop on the B foreground nearest the A crop center | `stage4_paired_crop.run` |
 
-Prerequisite for arms 2/3/paired: run `extract_foreground_masks.py` once on
-`trainB` and `testB` to create `trainB_mask/` and `testB_mask/`.
+All built. Prerequisite for arms 2 and 4: `sbatch mask_prep/extract_domain_b_masks.run`
+first (domain-B masks). Arms are single-knob changes vs arm 1.
 
 ## E2 / E3
 
