@@ -2,12 +2,14 @@
 
 The multi-prior dataset already ships a domain-A segmentation prior directory
 (e.g. ``trainA_segmentation/``) whose PNGs are the color-coded body-part
-segmentation frames: each body id is painted with a fixed-seed palette color
-(``build_label_palette``, background = black), where the painted label is
-``body_id + 1`` (simulate.py maps MuJoCo background -1 -> 0 before colorizing).
-This script inverts that coloring -- nearest palette color per pixel -> label ->
-body id -> body-part group -- and writes one binary mask per group, aligned to
-the images by basename:
+segmentation frames: each segmentation label is painted with a fixed-seed
+palette color (``build_label_palette``, background = black). The painted label
+is the geom index in the full world model shifted so background == 0 (simulate.py
+builds it from ``all_world_geoms``; MuJoCo background -1 -> label 0), i.e. the
+exact same integer as ``postprocessed/segmentation_labels`` -- see
+``CANONICAL_SEGMENTATION_LABELS`` in extract_dataset.py. This script inverts that
+coloring -- nearest palette color per pixel -> label -> body-part group -- and
+writes one binary mask per group, aligned to the images by basename:
 
     <dataset>/trainA_segmentation/<stem>.png
       -> <dataset>/trainA_head_mask/<stem>.png, trainA_thorax_mask/, ... legs_mask/
@@ -36,11 +38,11 @@ import tyro
 from poseforge.neuromechfly.geometry_buffers import build_label_palette
 from poseforge.style_transfer.scripts.extract_dataset import BODYPART_ID_GROUPS
 
-# Highest body id across all groups; the color palette must cover label
-# (max_body_id + LABEL_OFFSET).
-_MAX_BODY_ID = max(i for ids in BODYPART_ID_GROUPS.values() for i in ids)
-# simulate.py colorizes label = body_id + 1 (MuJoCo background -1 -> label 0).
-LABEL_OFFSET = 1
+# Highest segmentation label across all groups; the palette must have an entry
+# for every label 0..max so nearest-color inversion can recover it. The painted
+# label IS the segmentation id (no offset): simulate.py colorizes palette[label]
+# where label already has background == 0, so inversion yields that same id.
+_MAX_LABEL = max(i for ids in BODYPART_ID_GROUPS.values() for i in ids)
 
 
 @dataclass
@@ -91,9 +93,9 @@ def _labels_from_rgb(seg_rgb: np.ndarray, palette: np.ndarray) -> np.ndarray:
 
 
 def _part_masks_from_labels(labels: np.ndarray) -> dict[str, np.ndarray]:
-    body_ids = labels - LABEL_OFFSET  # label 0 (background) -> -1, not any part
+    # `labels` are segmentation ids directly (background == 0, not in any group).
     return {
-        part: np.isin(body_ids, part_ids)
+        part: np.isin(labels, part_ids)
         for part, part_ids in BODYPART_ID_GROUPS.items()
     }
 
@@ -175,7 +177,7 @@ def main(config: Config) -> None:
         part_dir.mkdir(parents=True, exist_ok=True)
         output_dirs[part] = part_dir
 
-    palette = build_label_palette(_MAX_BODY_ID + LABEL_OFFSET + 1, seed=config.palette_seed)
+    palette = build_label_palette(_MAX_LABEL + 1, seed=config.palette_seed)
 
     print(
         f"Inverting {len(segmentation_paths)} segmentation frames in "

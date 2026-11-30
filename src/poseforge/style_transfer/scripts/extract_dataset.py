@@ -1,5 +1,6 @@
 import os
 import re
+import json
 import h5py
 import numpy as np
 import pandas as pd
@@ -129,26 +130,138 @@ def list_spotlight_recordings_and_num_frames(
     return num_frames_dict
 
 
-# Body-part groupings for per-part silhouette masks, validated 2026-11-30
-# against the NeuroMechFly segmentation body ids (0 = background). Halteres are
-# grouped with the thorax; the wings are their own part.
-BODYPART_ID_GROUPS: dict[str, list[int]] = {
-    # head, rostrum, haustellum, eyes, antennae (pedicel/funiculus/arista)
-    "head": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-    # c_thorax + left/right halteres
-    "thorax": [1, 20, 21],
-    # c_abdomen12/3/4/5/6
-    "abdomen": [13, 14, 15, 16, 17],
-    # left/right wing
-    "wings": [18, 19],
-    # all coxa / trochanterfemur / tibia / tarsus1-5 across the 6 legs
-    "legs": list(range(22, 70)),
+# --------------------------------------------------------------------------- #
+# Per-body-part groupings for the segmentation masks.
+#
+# IMPORTANT: the integer in `postprocessed/segmentation_labels` (and in the
+# colorized segmentation video) is the GEOM index in the full world model,
+# offset by one so background == 0 -- see simulate.py, which builds the mapping
+# from `all_world_geoms`. That ordering is NOT the 69-entry body list: it also
+# contains `ground_plane` (label 1), and both wings/halteres are their own
+# geoms. So the labels are:
+#
+#     0  Background        1  ground_plane      2  nmf/c_thorax
+#     3..13  head (c_head, rostrum, haustellum, eyes, antennae incl. arista)
+#     14..18 abdomen (c_abdomen12/3/4/5/6)      19,20  wings      21,22  halteres
+#     23..70 legs (coxa / trochanterfemur / tibia / tarsus1-5 across 6 legs)
+#
+# Grouping by hardcoded integer RANGES silently misroutes parts if that order
+# ever shifts (it is how arista once landed in the abdomen group). So the groups
+# are derived from the geom NAMES instead: `_bodypart_of_geom` assigns each geom
+# name to a part, and `resolve_bodypart_ids` turns a name->label map into the
+# integer groups. `BODYPART_ID_GROUPS` below is that resolution of the canonical
+# labels; the extractors re-resolve from each simulation h5's own `keys` attr
+# when it is present, so a future rebuild cannot silently corrupt the masks.
+# --------------------------------------------------------------------------- #
+
+# Canonical name -> segmentation label, verified 2026-11-30 against
+# processed_simulation_data.h5["postprocessed/segmentation_labels"].attrs["keys"].
+CANONICAL_SEGMENTATION_LABELS: dict[str, int] = {
+    "Background": 0, "ground_plane": 1,
+    "nmf/c_thorax": 2, "nmf/c_head": 3, "nmf/c_rostrum": 4, "nmf/c_haustellum": 5,
+    "nmf/l_eye": 6, "nmf/r_eye": 7,
+    "nmf/l_pedicel": 8, "nmf/l_funiculus": 9, "nmf/l_arista": 10,
+    "nmf/r_pedicel": 11, "nmf/r_funiculus": 12, "nmf/r_arista": 13,
+    "nmf/c_abdomen12": 14, "nmf/c_abdomen3": 15, "nmf/c_abdomen4": 16,
+    "nmf/c_abdomen5": 17, "nmf/c_abdomen6": 18,
+    "nmf/l_wing": 19, "nmf/r_wing": 20, "nmf/l_haltere": 21, "nmf/r_haltere": 22,
+    **{
+        f"nmf/{side}{leg}_{seg}": 23 + leg_index * 8 + seg_index
+        for leg_index, (side, leg) in enumerate(
+            [("l", "f"), ("l", "m"), ("l", "h"), ("r", "f"), ("r", "m"), ("r", "h")]
+        )
+        for seg_index, seg in enumerate(
+            ["coxa", "trochanterfemur", "tibia",
+             "tarsus1", "tarsus2", "tarsus3", "tarsus4", "tarsus5"]
+        )
+    },
 }
 
+# Order the per-part mask directories are created / iterated in.
+BODYPART_ORDER: tuple[str, ...] = ("head", "thorax", "abdomen", "wings", "legs")
 
-def _write_bodypart_masks(seg: np.ndarray, output_dir: Path, stem: str) -> None:
-    """Write one binary per-part mask (trainA_<part>_mask/<stem>.png) per group."""
-    for part_name, part_ids in BODYPART_ID_GROUPS.items():
+# Geom names that are never part of the fly and must be excluded from every mask.
+_NON_FLY_GEOM_NAMES = frozenset({"Background", "ground_plane"})
+
+
+def _bodypart_of_geom(geom_name: str) -> str | None:
+    """Return the body-part group for one segmentation geom name, or None.
+
+    None means the geom is not part of the fly (background / ground plane) and
+    belongs to no mask. Keying off names (not integer ids) keeps the grouping
+    correct even if the geom ordering behind the labels changes.
+    """
+    if geom_name in _NON_FLY_GEOM_NAMES:
+        return None
+    base = geom_name.split("/", 1)[1] if "/" in geom_name else geom_name
+    if base in ("c_head", "c_rostrum", "c_haustellum", "l_eye", "r_eye") or base.endswith(
+        ("_pedicel", "_funiculus", "_arista")
+    ):
+        return "head"
+    if base == "c_thorax" or base.endswith("_haltere"):
+        return "thorax"
+    if base.startswith("c_abdomen"):
+        return "abdomen"
+    if base.endswith("_wing"):
+        return "wings"
+    if base.endswith(("_coxa", "_trochanterfemur", "_tibia")) or re.fullmatch(
+        r".*_tarsus\d", base
+    ):
+        return "legs"
+    raise ValueError(
+        f"Segmentation geom {geom_name!r} is not assigned to any body part; "
+        "extend _bodypart_of_geom() to cover it."
+    )
+
+
+def resolve_bodypart_ids(name_to_label: dict[str, int]) -> dict[str, list[int]]:
+    """Turn a name->label map into integer id groups by body part.
+
+    Every fly geom is assigned to exactly one part (background / ground plane are
+    dropped). Raises if a geom name cannot be grouped, so a silent misroute
+    surfaces loudly instead of poisoning the masks.
+    """
+    groups: dict[str, list[int]] = {part: [] for part in BODYPART_ORDER}
+    for name, label in name_to_label.items():
+        part = _bodypart_of_geom(name)
+        if part is not None:
+            groups[part].append(int(label))
+    return {part: sorted(ids) for part, ids in groups.items()}
+
+
+def _segmentation_label_map(seg_dataset: "h5py.Dataset") -> dict[str, int] | None:
+    """Read the name->label mapping stored on the segmentation dataset, if any."""
+    raw = seg_dataset.attrs.get("keys")
+    if raw is None:
+        return None
+    if isinstance(raw, bytes):
+        raw = raw.decode()
+    try:
+        return {str(name): int(label) for name, label in json.loads(raw).items()}
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+# Default groups: the name-driven resolution of the canonical labels. Used when a
+# simulation h5 does not carry its own `keys` attribute.
+BODYPART_ID_GROUPS: dict[str, list[int]] = resolve_bodypart_ids(
+    CANONICAL_SEGMENTATION_LABELS
+)
+
+
+def _write_bodypart_masks(
+    seg: np.ndarray,
+    output_dir: Path,
+    stem: str,
+    part_id_groups: dict[str, list[int]] = BODYPART_ID_GROUPS,
+) -> None:
+    """Write one binary per-part mask (trainA_<part>_mask/<stem>.png) per group.
+
+    `part_id_groups` maps body part -> segmentation label ids; pass the groups
+    resolved from this simulation's own `keys` attribute so the masks are correct
+    even if the geom ordering differs from the canonical default.
+    """
+    for part_name, part_ids in part_id_groups.items():
         part_mask = np.isin(seg, part_ids).astype(np.uint8) * 255
         part_dir = output_dir.parent / f"{output_dir.name}_{part_name}_mask"
         part_dir.mkdir(parents=True, exist_ok=True)
@@ -186,17 +299,21 @@ def _extract_one_nmf_video(
 
     # Load the per-pixel segmentation labels from the simulation h5 once per
     # video. "postprocessed/segmentation_labels" is integer-labelled with
-    # 0=background and body ids 1..69 (see BODYPART_ID_GROUPS), aligned with the
-    # rendered video frames. Read all needed frames in a single sorted,
-    # de-duplicated fancy-index call instead of one slice per frame.
+    # 0=background and the geom-order body ids (see CANONICAL_SEGMENTATION_LABELS),
+    # aligned with the rendered video frames. Read all needed frames in a single
+    # sorted, de-duplicated fancy-index call instead of one slice per frame.
     h5_path = video_path.parent / "processed_simulation_data.h5"
     segs_dict: dict[int, np.ndarray] = {}
+    part_id_groups = BODYPART_ID_GROUPS
     if h5_path.is_file():
         unique_sorted = sorted(set(frame_indices))
         try:
             with h5py.File(h5_path, "r") as h5_file:
                 seg_dataset = h5_file["postprocessed/segmentation_labels"]
                 segs = np.asarray(seg_dataset[unique_sorted])
+                label_map = _segmentation_label_map(seg_dataset)
+            if label_map is not None:
+                part_id_groups = resolve_bodypart_ids(label_map)
             for frame_idx, seg in zip(unique_sorted, segs):
                 segs_dict[frame_idx] = seg
         except (OSError, KeyError, IndexError, ValueError) as exc:
@@ -236,7 +353,7 @@ def _extract_one_nmf_video(
         imageio.imwrite(mask_dir / f"{stem}.png", silhouette)
 
         if write_bodypart_masks:
-            _write_bodypart_masks(seg, output_dir, stem)
+            _write_bodypart_masks(seg, output_dir, stem, part_id_groups)
 
         num_written += 1
     return num_written, num_skipped
@@ -247,10 +364,14 @@ def _add_bodypart_masks_for_h5(
 ) -> int:
     """Write per-part masks for every (frame_idx, image_dir, stem) of one h5."""
     frame_indices = sorted({frame_idx for frame_idx, _, _ in jobs})
+    part_id_groups = BODYPART_ID_GROUPS
     try:
         with h5py.File(h5_path, "r") as h5_file:
             seg_dataset = h5_file["postprocessed/segmentation_labels"]
             segs = np.asarray(seg_dataset[frame_indices])
+            label_map = _segmentation_label_map(seg_dataset)
+        if label_map is not None:
+            part_id_groups = resolve_bodypart_ids(label_map)
     except (OSError, KeyError, IndexError, ValueError) as exc:
         logging.warning(f"Failed to read {h5_path} ({exc}); skipping its frames.")
         return 0
@@ -260,7 +381,7 @@ def _add_bodypart_masks_for_h5(
         seg = seg_by_idx.get(frame_idx)
         if seg is None:
             continue
-        _write_bodypart_masks(seg, image_dir, stem)
+        _write_bodypart_masks(seg, image_dir, stem, part_id_groups)
         num_written += 1
     return num_written
 
