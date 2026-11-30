@@ -24,20 +24,20 @@ Defined in `BODYPART_ID_GROUPS` in `extract_dataset.py`.
 
 ## Step 1 — write the per-part masks (CPU job)
 
-Add per-part masks to the **existing** dataset without re-decoding videos. It is
-filename-driven: it reads the existing domain-A image names and writes masks for
-exactly those frames from the simulation h5, so masks are guaranteed aligned to
-the images on disk (a wrong rendering dir fails loudly, never silently
-misaligns).
+Derive the per-part masks from the multi-prior dataset's color-coded
+segmentation prior (`trainA_segmentation/`, `testA_segmentation/`), which is
+already aligned with the trainA images:
 
 ```bash
-sbatch ../mask_prep/extract_bodypart_masks.run
+sbatch ../mask_prep/extract_bodypart_masks_from_segmentation.run
 ```
 
-Set `NMF_RENDERING_DIR` in that script to the same renderings tree this dataset
-was extracted from. It writes `trainA_<part>_mask/` and `testA_<part>_mask/` for
-all five parts. (For a full re-extraction instead, pass `--write-bodypart-masks`
-to `extract_dataset.py`.)
+It inverts the palette (nearest color → body id → part) and writes
+`trainA_<part>_mask/` + `testA_<part>_mask/` for all five parts, plus
+`<split>_part_preview/` overlays. The prior is h264-decoded, so it is slightly
+lossy at the thinnest leg tips — fine for centering crops, but **check the
+preview overlays** before training. For pixel-exact labels instead (reads the
+simulation h5 directly), use `../mask_prep/extract_bodypart_masks.run`.
 
 ## Step 2 — train (once masks exist)
 

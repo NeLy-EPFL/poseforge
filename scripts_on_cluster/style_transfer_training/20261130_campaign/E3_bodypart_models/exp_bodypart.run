@@ -40,7 +40,9 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 PROJECT_ROOT="/home/$USER/poseforge"
 TRAINING_SCRIPT_PATH="src/poseforge/style_transfer/scripts/train_cut_model.py"
-DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+# Multi-prior dataset: it ships the segmentation prior the per-part masks are
+# derived from, and its trainA/trainB are what these models translate between.
+DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
 
 CAMPAIGN_TAG="20261130_campaign/E3_bodypart_models"
 OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/${CAMPAIGN_TAG}"

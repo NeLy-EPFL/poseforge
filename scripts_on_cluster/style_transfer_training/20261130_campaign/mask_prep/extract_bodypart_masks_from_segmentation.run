@@ -1,0 +1,49 @@
+#!/bin/bash -l
+
+# CPU job: per-body-part masks for E3, inverted from the multi-prior dataset's
+# color-coded segmentation prior (trainA_segmentation/, testA_segmentation/).
+#
+# Writes trainA_<part>_mask/ and testA_<part>_mask/ aligned by basename, plus
+# <split>_part_preview/ overlays to eyeball. Slightly lossy (the prior came from
+# an h264 video) but adequate for centering crops on a body part; for exact
+# labels use mask_prep/extract_bodypart_masks.run (reads the simulation h5).
+
+#SBATCH --job-name st_bodypart_masks_seg
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 10
+#SBATCH --mem 65GB
+#SBATCH --time 3:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/mask_prep/output_%x_%j.log
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+PROJECT_ROOT="/home/$USER/poseforge"
+cd "$PROJECT_ROOT"
+
+# Multi-prior dataset that ships the segmentation prior (same dataset E3 trains on).
+DATASET_DIR="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
+NUM_WORKERS=$SLURM_CPUS_PER_TASK
+
+echo "Inverting segmentation prior -> per-part masks at $(date) for $DATASET_DIR"
+
+for SPLIT in trainA testA; do
+    SEG_DIR="$DATASET_DIR/${SPLIT}_segmentation"
+    if [ ! -d "$SEG_DIR" ]; then
+        echo "WARNING: $SEG_DIR not found, skipping $SPLIT"
+        continue
+    fi
+    echo "=== $SPLIT ==="
+    python -u -m poseforge.style_transfer.scripts.extract_bodypart_masks_from_segmentation \
+        --segmentation-dir "$SEG_DIR" \
+        --num-workers "$NUM_WORKERS"
+done
+
+echo "Done at $(date). Check ${DATASET_DIR}/trainA_part_preview/ before training."
