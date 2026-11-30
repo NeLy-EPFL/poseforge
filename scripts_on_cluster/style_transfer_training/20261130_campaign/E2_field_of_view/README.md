@@ -48,9 +48,28 @@ Short benchmark schedule (`N_EPOCHS=3`, no decay): enough to read steady-state
 iter time and peak memory within one epoch. Raise `N_EPOCHS` only if you want a
 full **quality** comparison rather than just timing/RAM.
 
+## Result: full frame fits on a B200
+
+The full-frame benchmark was run on a **B200** node. The monitor showed
+full-frame 912² at batch 16 using **~123974 / 183359 MB GPU memory (~68 %,
+~58 GB headroom)** at **~100 % GPU utilisation**, host RAM ~121 / 1511 GB. So it
+does **not** OOM there — no need to drop batch size or frame size. (On an 80 GB
+H100 it still would; the B200's 192 GB card is what makes batch 16 full-frame
+viable.)
+
+## Real full-frame training run
+
+`exp_fullframe_bs16_train.run` promotes the full-frame arm from a 3-epoch timing
+probe to a real model: **~80 epochs in 36 h = 60 flat + 20 linear LR anneal to
+0**, batch 16, on `--partition=b200`. Same whole-frame recipe (resize to
+`NATIVE_SIZE`, no crop, no curriculum) — just trained to convergence. spack is
+disabled in it (it crashes on the B200 Xeon); the conda env supplies everything
+CUT needs.
+
 ## Submit
 
 ```bash
 sbatch exp_cropped_control_bs16.run   # baseline: should fit, like exp1 did
-sbatch exp_fullframe_bs16.run         # stress test: likely OOM at bs16
+sbatch exp_fullframe_bs16.run         # stress test: fits on B200, OOMs on H100
+sbatch exp_fullframe_bs16_train.run   # real full-frame run: 80 epochs / 36 h on B200
 ```
