@@ -107,6 +107,14 @@ if __name__ == "__main__":
     # then take the first VAL_MAX_SAMPLES as a single batch.
     val_opt = copy.copy(opt)
     val_opt.phase = "test"
+    # copy.copy carries over --a_mask_dirname. When it is set (the E3 per-part
+    # runs pass "trainA_<part>_mask") the dataset resolves it phase-blind, so the
+    # val loader would read testA images but look up their masks in the TRAIN
+    # mask directory and crash on the first sample -- the splits are disjoint, so
+    # no testA frame has a mask there. The validation pass only renders
+    # netG(real_A) for a preview grid and never reads A_mask, so clear it and let
+    # the dataset fall back to the phase-aware default (testA_mask, if present).
+    val_opt.a_mask_dirname = None
     val_opt.serial_batches = True
     val_opt.no_flip = True
     val_opt.batch_size = VAL_MAX_SAMPLES
