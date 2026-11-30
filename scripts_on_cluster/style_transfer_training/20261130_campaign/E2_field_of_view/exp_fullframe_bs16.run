@@ -1,0 +1,159 @@
+#!/bin/bash -l
+
+# Full-frame timing experiment (vs exp_cropped_control_bs16.run).
+#
+# Question: how expensive (wall-time per iteration + peak GPU/host RAM) is it
+# to train CUT on the WHOLE native frame instead of a 256 crop, at batch 16?
+#
+# This arm feeds the full native frame (no crop) at its native pixel scale.
+# The control arm feeds a native-scale 256 crop (same per-pixel content, just a
+# smaller field of view), so the ONLY things that differ between the two runs
+# are field-of-view and the memory/time that comes with it.
+#
+# ---------------------------------------------------------------------------
+# !! MEMORY WARNING -- READ BEFORE SUBMITTING !!
+# Batch 16 "worked in the past" at a 256 CROP. A full 912x912 frame is
+# (912/256)^2 ~= 12.7x the activations of a 256 crop. At batch 16 that is
+# ~13x the activation memory of the run that fit, so this WILL very likely OOM
+# on an 80 GB H100. That is expected and is exactly what the resource monitor
+# below is here to capture: submit it, watch monitor_<jobid>.csv, and read off
+# the batch size / frame size that actually fits. Drop BATCH_SIZE (or set
+# NATIVE_SIZE lower) and resubmit to binary-search the ceiling.
+# ---------------------------------------------------------------------------
+
+#SBATCH --job-name cut_fullframe_bs16
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 04:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /work/upramdya/%u/poseforge/style_transfer/20261130_campaign/E2_field_of_view/outputs/%x_%j.out
+
+set -euo pipefail
+
+echo "Hello from $(hostname)"
+
+# -----------------------------------------------------------------------------
+# Environment setup
+# -----------------------------------------------------------------------------
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+# Reduce fragmentation-driven OOM a little and make the ceiling cleaner to read.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+# -----------------------------------------------------------------------------
+PROJECT_ROOT="/home/$USER/poseforge"
+TRAINING_SCRIPT_PATH="src/poseforge/style_transfer/scripts/train_cut_model.py"
+DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+
+CAMPAIGN_TAG="20261130_campaign/E2_field_of_view"
+OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/${CAMPAIGN_TAG}"
+CHECKPOINT_BASEDIR="${OUTPUT_BASE}/checkpoints"
+LOG_BASEDIR="${OUTPUT_BASE}/logs"
+WANDB_BASEDIR="${OUTPUT_BASE}/wandb"
+OUT_BASEDIR="${OUTPUT_BASE}/outputs"
+
+# -----------------------------------------------------------------------------
+# Exposed model/training hyperparameters
+# -----------------------------------------------------------------------------
+RUN_NAME="$SLURM_JOB_NAME"
+
+# Architecture / loss (identical to the control -- only preprocess/size differ)
+NGF=48
+NETG="stylegan2"
+LAMBDA_GAN=0.1
+LR_POLICY="linear"
+
+# >>> The variables that define THIS arm <<<
+# Full frame: resize the native frame to a fixed square so the batch is
+# well-defined, at NATIVE_SIZE = the dataset's real frame size (no downsampling
+# if you set it correctly). Set NATIVE_SIZE to your actual frame edge length.
+NATIVE_SIZE=912
+PREPROCESS="resize"        # resize-to-NATIVE_SIZE, NO crop -> whole frame
+LOAD_SIZE=$NATIVE_SIZE
+CROP_SIZE=$NATIVE_SIZE
+FINETUNE_LOAD_SIZE=$NATIVE_SIZE
+
+# Optimization / schedule -- SHORT benchmark. Raise N_EPOCHS for a real
+# quality comparison; timing + peak RAM are already visible within one epoch.
+BATCH_SIZE=16
+LR=0.001
+START_EPOCH="latest"
+N_EPOCHS=3
+N_EPOCHS_DECAY=0
+
+# Runtime / logging
+CUT_MODE="CUT"
+SAVE_EPOCH_FREQ=1
+NUM_THREADS=16
+PRINT_FREQ=50              # frequent per-iter timing in the .out log
+
+# -----------------------------------------------------------------------------
+RUN_ID=$(date +"%Y%m%d_%H%M%S")
+BASE_RUN_NAME="${RUN_ID}_${RUN_NAME}"
+CHECKPOINT_DIR="${CHECKPOINT_BASEDIR}/${BASE_RUN_NAME}"
+LOG_DIR="${LOG_BASEDIR}/${BASE_RUN_NAME}"
+WANDB_DIR="${WANDB_BASEDIR}/${BASE_RUN_NAME}"
+mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "$WANDB_DIR" "$OUT_BASEDIR"
+export WANDB_DIR
+
+# -----------------------------------------------------------------------------
+# Background resource monitor: host RAM + GPU memory every 5 s -> CSV.
+# This is the "monitor RAM so we can debug" part. Peak columns tell you whether
+# the job died from GPU OOM (gpu_mem_used near gpu_mem_total) or host RAM.
+# -----------------------------------------------------------------------------
+MONITOR_LOG="${OUT_BASEDIR}/monitor_${SLURM_JOB_ID:-local}.csv"
+monitor_resources() {
+    echo "unix_ts,host_ram_used_gb,host_ram_total_gb,gpu_mem_used_mb,gpu_mem_total_mb,gpu_util_pct" > "$MONITOR_LOG"
+    while true; do
+        ts=$(date +%s)
+        host=$(free -g | awk '/^Mem:/{print $3","$2}')
+        gpu=$(nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu \
+              --format=csv,noheader,nounits | head -1 | tr -d ' ')
+        echo "${ts},${host},${gpu}" >> "$MONITOR_LOG"
+        sleep 5
+    done
+}
+monitor_resources &
+MONITOR_PID=$!
+trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+echo "Resource monitor -> $MONITOR_LOG (PID $MONITOR_PID)"
+
+# -----------------------------------------------------------------------------
+# Train
+# -----------------------------------------------------------------------------
+cd "$PROJECT_ROOT"
+
+echo "ARM: FULL FRAME  (preprocess=$PREPROCESS, size=$NATIVE_SIZE, batch=$BATCH_SIZE)"
+echo "Training starting at $(date)"
+echo "Run name: $BASE_RUN_NAME"
+
+python -u "$TRAINING_SCRIPT_PATH" \
+    --dataroot "$DATASET_PATH" \
+    --name "$BASE_RUN_NAME" \
+    --CUT_mode "$CUT_MODE" \
+    --checkpoints_dir "$CHECKPOINT_DIR" \
+    --tensorboard_log_dir "$LOG_DIR" \
+    --epoch "$START_EPOCH" \
+    --n_epochs "$N_EPOCHS" \
+    --n_epochs_decay "$N_EPOCHS_DECAY" \
+    --lr "$LR" \
+    --ngf "$NGF" \
+    --netG "$NETG" \
+    --batch_size "$BATCH_SIZE" \
+    --lambda_GAN "$LAMBDA_GAN" \
+    --save_epoch_freq "$SAVE_EPOCH_FREQ" \
+    --num_threads "$NUM_THREADS" \
+    --print_freq "$PRINT_FREQ" \
+    --preprocess "$PREPROCESS" \
+    --crop_size "$CROP_SIZE" \
+    --load_size "$LOAD_SIZE" \
+    --finetune_load_size "$FINETUNE_LOAD_SIZE" \
+    --lr_policy "$LR_POLICY"
+
+echo "Training ends at $(date)"

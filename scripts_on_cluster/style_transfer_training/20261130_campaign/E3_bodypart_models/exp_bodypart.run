@@ -1,0 +1,122 @@
+#!/bin/bash -l
+
+# Per-body-part style-transfer model (one of {head, thorax, abdomen, legs}).
+# Usage:  sbatch exp_bodypart.run <part>
+#
+# Reuses the --foreground_crop machinery: instead of the full-silhouette mask,
+# it points --a_mask_dirname at a PER-PART mask directory so every training
+# crop is centered on that body part. Short full-image curriculum first
+# (whole frame resized to 256 for the first FG_START_EPOCH epochs), then native
+# part-centered crops. The task is easier (one part, consistent framing), so a
+# ~1 day budget is enough.
+#
+# PREREQUISITE (not yet built -- see README.md): per-part mask directories
+#   <dataroot>/trainA_<part>_mask/  and  <dataroot>/testA_<part>_mask/
+# produced by extending extract_dataset.py to write masks grouped by the
+# segmentation `keys`. Confirm the head/thorax/abdomen/legs key grouping
+# (abdomen separability in particular) before extracting.
+
+#SBATCH --job-name cut_bodypart
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 24:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /work/upramdya/%u/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/outputs/%x_%j.out
+
+set -euo pipefail
+
+PART="${1:?usage: sbatch exp_bodypart.run <head|thorax|abdomen|wings|legs>}"
+
+echo "Hello from $(hostname) -- body part: $PART"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+PROJECT_ROOT="/home/$USER/poseforge"
+TRAINING_SCRIPT_PATH="src/poseforge/style_transfer/scripts/train_cut_model.py"
+DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+
+CAMPAIGN_TAG="20261130_campaign/E3_bodypart_models"
+OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/${CAMPAIGN_TAG}"
+CHECKPOINT_BASEDIR="${OUTPUT_BASE}/checkpoints"
+LOG_BASEDIR="${OUTPUT_BASE}/logs"
+WANDB_BASEDIR="${OUTPUT_BASE}/wandb"
+OUT_BASEDIR="${OUTPUT_BASE}/outputs"
+
+RUN_NAME="${SLURM_JOB_NAME}_${PART}"
+
+# Architecture / loss
+NGF=48
+NETG="stylegan2"
+LAMBDA_GAN=0.1
+LR_POLICY="linear"
+
+# >>> Per-part crop + curriculum <<<
+PART_MASK_DIRNAME="trainA_${PART}_mask"   # per-part mask dir under <dataroot>
+# Legs are thin + peripheral -> stronger periphery weighting; compact parts flat.
+if [ "$PART" = "legs" ]; then PERIPHERY_POWER=3.0; else PERIPHERY_POWER=0.0; fi
+FG_START_EPOCH=10                         # full-image warmup length (epochs)
+
+# Warmup preprocess = whole frame resized to 256 (easy global stage).
+PREPROCESS="resize"
+LOAD_SIZE=256
+CROP_SIZE=256
+
+# Optimization / schedule (~1 day; easier task than the full-body model)
+BATCH_SIZE=16
+LR=0.001
+START_EPOCH="latest"
+N_EPOCHS=40
+N_EPOCHS_DECAY=60
+
+CUT_MODE="CUT"
+SAVE_EPOCH_FREQ=5
+NUM_THREADS=16
+PRINT_FREQ=100
+
+RUN_ID=$(date +"%Y%m%d_%H%M%S")
+BASE_RUN_NAME="${RUN_ID}_${RUN_NAME}"
+CHECKPOINT_DIR="${CHECKPOINT_BASEDIR}/${BASE_RUN_NAME}"
+LOG_DIR="${LOG_BASEDIR}/${BASE_RUN_NAME}"
+WANDB_DIR="${WANDB_BASEDIR}/${BASE_RUN_NAME}"
+mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "$WANDB_DIR" "$OUT_BASEDIR"
+export WANDB_DIR
+
+cd "$PROJECT_ROOT"
+echo "ARM: body part '$PART'  (mask=$PART_MASK_DIRNAME, periphery=$PERIPHERY_POWER, "
+echo "     warmup=$FG_START_EPOCH epochs full-image, then native part crops, batch=$BATCH_SIZE)"
+echo "Training starting at $(date)"
+
+python -u "$TRAINING_SCRIPT_PATH" \
+    --dataroot "$DATASET_PATH" \
+    --name "$BASE_RUN_NAME" \
+    --CUT_mode "$CUT_MODE" \
+    --checkpoints_dir "$CHECKPOINT_DIR" \
+    --tensorboard_log_dir "$LOG_DIR" \
+    --epoch "$START_EPOCH" \
+    --n_epochs "$N_EPOCHS" \
+    --n_epochs_decay "$N_EPOCHS_DECAY" \
+    --lr "$LR" \
+    --ngf "$NGF" \
+    --netG "$NETG" \
+    --batch_size "$BATCH_SIZE" \
+    --lambda_GAN "$LAMBDA_GAN" \
+    --save_epoch_freq "$SAVE_EPOCH_FREQ" \
+    --num_threads "$NUM_THREADS" \
+    --print_freq "$PRINT_FREQ" \
+    --preprocess "$PREPROCESS" \
+    --crop_size "$CROP_SIZE" \
+    --load_size "$LOAD_SIZE" \
+    --foreground_crop \
+    --a_mask_dirname "$PART_MASK_DIRNAME" \
+    --foreground_periphery_power "$PERIPHERY_POWER" \
+    --foreground_crop_start_epoch "$FG_START_EPOCH" \
+    --lr_policy "$LR_POLICY"
+
+echo "Training ends at $(date)"

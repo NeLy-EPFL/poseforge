@@ -1,0 +1,149 @@
+#!/bin/bash -l
+
+# Cropped CONTROL for the full-frame timing experiment
+# (pair of exp_fullframe_bs16.run).
+#
+# This arm feeds a native-scale 256x256 crop taken directly from the native
+# frame (preprocess="crop" -> RandomCrop, NO resize). That keeps the pixel
+# scale identical to the full-frame arm ("similar pixel content"): a fly leg is
+# the same number of pixels wide in both runs. The only difference between the
+# two arms is the field of view (whole frame vs 256 window) and the
+# memory/time that follows from it.
+#
+# NOTE on the control choice: this is NOT random_center_patch (which mixes in a
+# 50% whole-frame-resized-to-256 branch and would therefore change the pixel
+# scale). We deliberately use a pure native crop so the comparison is clean. If
+# you instead want to match the historical single.run baseline, switch
+# PREPROCESS to "random_center_patch" and add --center_patch_offset.
+
+#SBATCH --job-name cut_cropped_control_bs16
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 04:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /work/upramdya/%u/poseforge/style_transfer/20261130_campaign/E2_field_of_view/outputs/%x_%j.out
+
+set -euo pipefail
+
+echo "Hello from $(hostname)"
+
+# -----------------------------------------------------------------------------
+# Environment setup
+# -----------------------------------------------------------------------------
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+# -----------------------------------------------------------------------------
+PROJECT_ROOT="/home/$USER/poseforge"
+TRAINING_SCRIPT_PATH="src/poseforge/style_transfer/scripts/train_cut_model.py"
+DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_pseudocolor_spotlight_dataset_gray"
+
+CAMPAIGN_TAG="20261130_campaign/E2_field_of_view"
+OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/${CAMPAIGN_TAG}"
+CHECKPOINT_BASEDIR="${OUTPUT_BASE}/checkpoints"
+LOG_BASEDIR="${OUTPUT_BASE}/logs"
+WANDB_BASEDIR="${OUTPUT_BASE}/wandb"
+OUT_BASEDIR="${OUTPUT_BASE}/outputs"
+
+# -----------------------------------------------------------------------------
+# Exposed model/training hyperparameters
+# -----------------------------------------------------------------------------
+RUN_NAME="$SLURM_JOB_NAME"
+
+# Architecture / loss (identical to the full-frame arm -- only preprocess/size differ)
+NGF=48
+NETG="stylegan2"
+LAMBDA_GAN=0.1
+LR_POLICY="linear"
+
+# >>> The variables that define THIS arm <<<
+# Native-scale 256 crop: no resize, pure RandomCrop at the frame's real pixel
+# scale. LOAD_SIZE is ignored by preprocess="crop" but kept for consistency.
+NATIVE_SIZE=912
+PREPROCESS="crop"          # RandomCrop(CROP_SIZE), NO resize -> native-scale window
+CROP_SIZE=256
+LOAD_SIZE=$NATIVE_SIZE
+FINETUNE_LOAD_SIZE=$CROP_SIZE
+
+# Optimization / schedule -- SHORT benchmark, identical to the full-frame arm.
+BATCH_SIZE=16
+LR=0.001
+START_EPOCH="latest"
+N_EPOCHS=3
+N_EPOCHS_DECAY=0
+
+# Runtime / logging
+CUT_MODE="CUT"
+SAVE_EPOCH_FREQ=1
+NUM_THREADS=16
+PRINT_FREQ=50
+
+# -----------------------------------------------------------------------------
+RUN_ID=$(date +"%Y%m%d_%H%M%S")
+BASE_RUN_NAME="${RUN_ID}_${RUN_NAME}"
+CHECKPOINT_DIR="${CHECKPOINT_BASEDIR}/${BASE_RUN_NAME}"
+LOG_DIR="${LOG_BASEDIR}/${BASE_RUN_NAME}"
+WANDB_DIR="${WANDB_BASEDIR}/${BASE_RUN_NAME}"
+mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "$WANDB_DIR" "$OUT_BASEDIR"
+export WANDB_DIR
+
+# -----------------------------------------------------------------------------
+# Background resource monitor (identical to the full-frame arm).
+# -----------------------------------------------------------------------------
+MONITOR_LOG="${OUT_BASEDIR}/monitor_${SLURM_JOB_ID:-local}.csv"
+monitor_resources() {
+    echo "unix_ts,host_ram_used_gb,host_ram_total_gb,gpu_mem_used_mb,gpu_mem_total_mb,gpu_util_pct" > "$MONITOR_LOG"
+    while true; do
+        ts=$(date +%s)
+        host=$(free -g | awk '/^Mem:/{print $3","$2}')
+        gpu=$(nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu \
+              --format=csv,noheader,nounits | head -1 | tr -d ' ')
+        echo "${ts},${host},${gpu}" >> "$MONITOR_LOG"
+        sleep 5
+    done
+}
+monitor_resources &
+MONITOR_PID=$!
+trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+echo "Resource monitor -> $MONITOR_LOG (PID $MONITOR_PID)"
+
+# -----------------------------------------------------------------------------
+# Train
+# -----------------------------------------------------------------------------
+cd "$PROJECT_ROOT"
+
+echo "ARM: CROPPED CONTROL  (preprocess=$PREPROCESS, crop=$CROP_SIZE, batch=$BATCH_SIZE)"
+echo "Training starting at $(date)"
+echo "Run name: $BASE_RUN_NAME"
+
+python -u "$TRAINING_SCRIPT_PATH" \
+    --dataroot "$DATASET_PATH" \
+    --name "$BASE_RUN_NAME" \
+    --CUT_mode "$CUT_MODE" \
+    --checkpoints_dir "$CHECKPOINT_DIR" \
+    --tensorboard_log_dir "$LOG_DIR" \
+    --epoch "$START_EPOCH" \
+    --n_epochs "$N_EPOCHS" \
+    --n_epochs_decay "$N_EPOCHS_DECAY" \
+    --lr "$LR" \
+    --ngf "$NGF" \
+    --netG "$NETG" \
+    --batch_size "$BATCH_SIZE" \
+    --lambda_GAN "$LAMBDA_GAN" \
+    --save_epoch_freq "$SAVE_EPOCH_FREQ" \
+    --num_threads "$NUM_THREADS" \
+    --print_freq "$PRINT_FREQ" \
+    --preprocess "$PREPROCESS" \
+    --crop_size "$CROP_SIZE" \
+    --load_size "$LOAD_SIZE" \
+    --finetune_load_size "$FINETUNE_LOAD_SIZE" \
+    --lr_policy "$LR_POLICY"
+
+echo "Training ends at $(date)"
