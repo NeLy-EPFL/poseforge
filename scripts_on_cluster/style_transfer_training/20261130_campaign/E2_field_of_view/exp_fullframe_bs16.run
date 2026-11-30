@@ -25,9 +25,9 @@
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
-#SBATCH --mem 92GB
+#SBATCH --mem 200GB
 #SBATCH --time 04:00:00
-#SBATCH --partition=h100
+#SBATCH --partition=b200
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
 #SBATCH --output /work/upramdya/%u/poseforge/style_transfer/20261130_campaign/E2_field_of_view/outputs/%x_%j.out
@@ -39,8 +39,8 @@ echo "Hello from $(hostname)"
 # -----------------------------------------------------------------------------
 # Environment setup
 # -----------------------------------------------------------------------------
-. ~/spack/share/spack/setup-env.sh
-spack load ffmpeg
+#. ~/spack/share/spack/setup-env.sh
+#spack load ffmpeg
 conda activate poseforge
 
 # Reduce fragmentation-driven OOM a little and make the ceiling cleaner to read.
