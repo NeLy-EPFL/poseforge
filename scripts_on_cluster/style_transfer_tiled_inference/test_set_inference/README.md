@@ -45,19 +45,18 @@ Knobs at the top of `gen_test_set_inference_scripts.py`:
 
 ## Run (on the cluster)
 
-1. **Smoke-test one checkpoint first** (the runner can't be validated off-cluster):
+1. **Smoke-test one checkpoint first** (the runner can't be validated off-cluster).
+   **Schedule it** — never run the runner directly on the login node (it needs a
+   GPU and would hammer the shared login node):
 
 ```bash
-python scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_test_set.py \
-    --checkpoint-path /work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/<run>/<run>/<epoch>_net_G.pth \
-    --primary-image-dir /work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset/testA \
-    --output-basedir /tmp/tsi_smoke \
-    --patch-batch-size 1024 --weight-type cosine --randomize-seams --seed 0 \
-    --device cuda --verbose
+sbatch scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/smoke_test.sbatch \
+    /work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/<run>/<run>/<epoch>_net_G.pth
 ```
 
-Check `/tmp/tsi_smoke/translated_<run>_epoch<epoch>/` holds 100 sensible PNGs, and
-note the wall-clock per checkpoint — use it to set `chunk_size` / `walltime`.
+When it finishes, check `tsi_smoke_<jobid>.out` (it prints the PNG count and
+timing) and that `/tmp/tsi_smoke/translated_<run>_epoch<epoch>/` holds 100 sensible
+PNGs. Use the reported wall-clock to set `chunk_size` / `walltime`.
 
 2. **Generate** the manifest + array script (reads the real `/work` tree):
 
