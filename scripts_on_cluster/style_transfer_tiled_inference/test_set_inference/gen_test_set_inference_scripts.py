@@ -97,6 +97,13 @@ def discover_checkpoints() -> list[Path]:
     (sorted by integer epoch), then flattened in a stable (run, epoch) order.
     """
     all_checkpoints = sorted(checkpoints_basedir.rglob("*_net_G.pth"))
+    # Drop non-epoch checkpoints such as ``latest_net_G.pth`` (a convenience copy
+    # of the newest epoch): they carry no integer epoch and would be duplicates.
+    all_checkpoints = [
+        checkpoint
+        for checkpoint in all_checkpoints
+        if checkpoint.stem[: -len("_net_G")].isdigit()
+    ]
     if conditions:
         all_checkpoints = [
             checkpoint
