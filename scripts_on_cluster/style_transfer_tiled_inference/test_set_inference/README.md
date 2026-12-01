@@ -74,3 +74,42 @@ sbatch scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/batc
 ```
 
 Re-submitting is safe: the runner uses `--no-override`, so it only fills gaps.
+
+## Scoring (rank the checkpoints)
+
+Once the `translated_*` folders exist, `score_test_set_translations.py` scores
+every checkpoint on two complementary, unsupervised axes and ranks them by
+**sum-of-positions** (lowest cumulative rank = best):
+
+- **Realism** — DINOv2 (`dinov2_vitl14_reg`) Kernel Inception Distance vs the
+  real test set (`testB`): `kid_cls` (whole-fly appearance) and `kid_fine` (the
+  top-K thin-structure patch tokens, so legs/bristles count). Lower = better.
+- **Leg integrity** — a network-free pose guard referenced to the simulation's
+  own `testA_segmentation` mask (paired to each translated frame **by stem**):
+  centerline recall of the expected legs × a fog-specificity guard. Higher =
+  fewer missing legs / less background haze. (Content/pose-fidelity IoU is
+  deliberately **not** scored — it rewarded a barely-translated synthetic look.)
+
+It's **one GPU job**: DINOv2 and the real-reference features load once, then
+every checkpoint folder is scored in a loop. The leg-metric morphology
+auto-scales to the detected frame resolution.
+
+**First, warm the DINOv2 hub cache on the LOGIN NODE** (compute nodes have no
+internet; the weights download once into the shared `~/.cache/torch/hub`):
+
+```bash
+conda activate poseforge
+python -c "import torch; torch.hub.load('facebookresearch/dinov2','dinov2_vitl14_reg',trust_repo=True)"
+```
+
+**Then submit the scoring job:**
+
+```bash
+sbatch scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/run_scoring.sbatch
+```
+
+Outputs land in `test_set_inference_translated/scoring/`: `metrics.json`,
+`ranking.json` + `ranking.csv` (the sum-of-positions table), and
+`curves.png` / `pareto.png` / `montage_*.png`. Edit the `testB` /
+`testA_segmentation` paths at the top of the sbatch if your dataset tree
+differs.
