@@ -366,6 +366,17 @@ def run_multiprior_tiled_inference_test_set(
     # checkpoints pay the backoff cost once rather than on every frame.
     effective_patch_batch_size = patch_batch_size
     for stem in stems:
+        # Draw this stem's seam phase FIRST, before any skip, so a stem's phase
+        # depends only on its position in the deterministic stem list. That way a
+        # resumed / gap-filling run reproduces exactly the phases a fresh full run
+        # would use, and the same stem sees the same seams across every checkpoint.
+        if randomize_seams and random_state is not None:
+            y_phase = int(random_state.randint(0, stride))
+            x_phase = int(random_state.randint(0, stride))
+        else:
+            y_phase = 0
+            x_phase = 0
+
         output_path = output_dir / f"{stem}.{extension}"
         if no_override and output_path.is_file():
             num_skipped += 1
@@ -385,13 +396,6 @@ def run_multiprior_tiled_inference_test_set(
                 f"Stacked test-set buffers have {stacked_frame.shape[-1]} channels "
                 f"but the model expects input_nc={input_nc} (stem '{stem}')."
             )
-
-        if randomize_seams and random_state is not None:
-            y_phase = int(random_state.randint(0, stride))
-            x_phase = int(random_state.randint(0, stride))
-        else:
-            y_phase = 0
-            x_phase = 0
 
         translated, effective_patch_batch_size = stylize_frame_with_oom_backoff(
             inference_pipeline=inference_pipeline,
