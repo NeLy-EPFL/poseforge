@@ -59,10 +59,15 @@ OUT_BASEDIR="${OUTPUT_BASE}/outputs"
 # -----------------------------------------------------------------------------
 RUN_NAME="$SLURM_JOB_NAME"
 
-# Architecture / loss (identical to the benchmark and to the cropped control)
+# Architecture / loss. NOTE (2026-12-01): raised lambda_GAN 0.1->1.0 and switched
+# netD basic (70x70 PatchGAN) -> stylegan2 (global discriminator that sees the whole
+# 912 frame). At full-frame 912 the patch D trivially won (D_real/D_fake -> ~0.01)
+# and the weak GAN term left the generator near-identity: content preserved via NCE,
+# no restyle. See E2 README for the loss-log evidence.
 NGF=48
 NETG="stylegan2"
-LAMBDA_GAN=0.1
+NETD="stylegan2"
+LAMBDA_GAN=1.0
 LR_POLICY="linear"
 
 # >>> The variables that define THIS arm <<<
@@ -78,7 +83,7 @@ FINETUNE_LOAD_SIZE=$NATIVE_SIZE   # == LOAD_SIZE -> finetune phase is a no-op he
 
 # Optimization / schedule (~80 epochs in 36 h: 60 flat + 20 LR anneal to 0)
 BATCH_SIZE=16
-LR=0.001
+LR=0.0002   # was 0.001: too high at 912 -> periodic D blow-ups (D_real spiked to 18-32)
 START_EPOCH="latest"
 N_EPOCHS=60
 N_EPOCHS_DECAY=20
@@ -143,6 +148,7 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --lr "$LR" \
     --ngf "$NGF" \
     --netG "$NETG" \
+    --netD "$NETD" \
     --batch_size "$BATCH_SIZE" \
     --lambda_GAN "$LAMBDA_GAN" \
     --save_epoch_freq "$SAVE_EPOCH_FREQ" \
