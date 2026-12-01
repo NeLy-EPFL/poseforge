@@ -8,6 +8,12 @@
 # GPU utilisation, with host RAM ~121 GB of ~1511 GB. So we can train a real
 # whole-frame model instead of a 3-epoch timing probe.
 #
+# CAVEAT (2026-12-01): that ~68 % number was the 70x70 patch D at 912. This run
+# now uses the stylegan2 D at 1024 (power-of-two requirement, see below), which
+# is heavier on both counts (~1.26x the pixels AND a bigger D). The ~58 GB
+# headroom may not absorb that -- if this OOMs, drop BATCH_SIZE 16 -> 8 (and,
+# for stability, LR 2e-4 -> 1e-4 to keep the effective step size similar).
+#
 # This arm feeds the WHOLE native frame (preprocess=resize to NATIVE_SIZE, no
 # crop) at native pixel scale -- no foreground crop and no curriculum: the
 # model always sees the entire fly. The point of E2 is field of view, so this
@@ -61,9 +67,9 @@ RUN_NAME="$SLURM_JOB_NAME"
 
 # Architecture / loss. NOTE (2026-12-01): raised lambda_GAN 0.1->1.0 and switched
 # netD basic (70x70 PatchGAN) -> stylegan2 (global discriminator that sees the whole
-# 912 frame). At full-frame 912 the patch D trivially won (D_real/D_fake -> ~0.01)
-# and the weak GAN term left the generator near-identity: content preserved via NCE,
-# no restyle. See E2 README for the loss-log evidence.
+# frame). At full frame the patch D trivially won (D_real/D_fake -> ~0.01) and the
+# weak GAN term left the generator near-identity: content preserved via NCE, no
+# restyle. See E2 README for the loss-log evidence.
 NGF=48
 NETG="stylegan2"
 NETD="stylegan2"
@@ -72,10 +78,14 @@ LR_POLICY="linear"
 
 # >>> The variables that define THIS arm <<<
 # Full frame: resize the native frame to a fixed square so the batch is
-# well-defined, at NATIVE_SIZE = the dataset's real frame edge length (no
-# downsampling if this is correct). If NATIVE_SIZE is wrong, resize silently
-# rescales and the pixel scale no longer matches the cropped control.
-NATIVE_SIZE=912
+# well-defined. NATIVE_SIZE MUST be a power of two: the stylegan2 discriminator
+# rounds min(load_size, crop_size) to the nearest power of two at build time and
+# then assumes the input really is that size (it shrinks the feature map to 4x4
+# before the final linear). The native frame is 912; feeding 912 made the D build
+# for 1024 but receive a 3x3 (not 4x4) final map -> "mat1 and mat2 shapes cannot
+# be multiplied (16x3456 and 6144x384)". So we resize the 912 frame UP to 1024
+# (the nearest power of two above 912; ~12% upscale, negligible interpolation).
+NATIVE_SIZE=1024
 PREPROCESS="resize"        # resize-to-NATIVE_SIZE, NO crop -> whole frame
 LOAD_SIZE=$NATIVE_SIZE
 CROP_SIZE=$NATIVE_SIZE
