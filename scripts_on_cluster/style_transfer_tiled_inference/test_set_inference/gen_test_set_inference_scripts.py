@@ -58,15 +58,18 @@ epoch_stride = 1
 # --- Scheduler shaping (see module docstring) ---
 # Checkpoints per array task. Size so each task runs ~20-40 min: measure one
 # checkpoint first (translate_time_per_checkpoint), then chunk_size ~= 30 min /
-# that time.
-chunk_size = 4
+# that time. Smoke test measured ~2m40s/checkpoint for an imageonly run (100
+# test frames incl. pipeline load); multiprior (15-channel) is a bit slower, so
+# ~3-4 min/checkpoint -> 8 checkpoints lands at ~25-30 min/task.
+chunk_size = 8
 # Max array tasks running at once (caps how many H100s we hold). Be a good
 # neighbour on a shared partition.
 array_throttle = 4
 # HONEST walltime per task. Calibrate: ~ chunk_size * per-checkpoint-time * 1.3.
+# 8 checkpoints * ~4 min * 1.3 ~= 42 min, so one hour is honest with headroom.
 # A 100-image test set per checkpoint is far shorter than the long video
 # subsegments, so this is deliberately modest -- raise it if a task times out.
-walltime = "02:00:00"
+walltime = "01:00:00"
 
 # Slurm resources (mirror the subsegment sweep template).
 partition = "h100"
