@@ -3,12 +3,12 @@
 # Per-body-part style-transfer model (one of {head, thorax, abdomen, legs}).
 # Usage:  sbatch exp_bodypart.run <part>
 #
-# Reuses the --foreground_crop machinery: instead of the full-silhouette mask,
-# it points --a_mask_dirname at a PER-PART mask directory so every training
-# crop is centered on that body part. Short full-image curriculum first
-# (whole frame resized to 256 for the first FG_START_EPOCH epochs), then native
-# part-centered crops. The task is easier (one part, consistent framing), so a
-# ~1 day budget is enough.
+# Reuses the --foreground_crop machinery with --bodypart_crop: --a_mask_dirname
+# points at a PER-PART mask directory, and every crop is centered on the
+# CENTROID of that part mask (plus a small jitter), with the SAME window
+# mirrored onto domain B so both domains always frame this one part. No
+# curriculum -- the task is a single part with consistent framing, so we focus
+# on it from epoch 0. The task is easier, so a ~1 day budget is enough.
 #
 # PREREQUISITE (not yet built -- see README.md): per-part mask directories
 #   <dataroot>/trainA_<part>_mask/  and  <dataroot>/testA_<part>_mask/
@@ -59,23 +59,16 @@ NETG="stylegan2"
 LAMBDA_GAN=0.1
 LR_POLICY="linear"
 
-# >>> Per-part crop + curriculum <<<
+# >>> Per-part crop (centroid-centered, no curriculum) <<<
+# Every crop is centered on the centroid of the part mask and the SAME window is
+# mirrored onto domain B, so both domains always frame this one part. No
+# whole-frame curriculum: focus on the part from epoch 0.
 PART_MASK_DIRNAME="trainA_${PART}_mask"   # per-part mask dir under <dataroot>
-# Legs are thin + peripheral -> stronger periphery weighting; compact parts flat.
-if [ "$PART" = "legs" ]; then PERIPHERY_POWER=3.0; else PERIPHERY_POWER=0.0; fi
-FG_START_EPOCH=0                          # crops from epoch 0; the curriculum
-                                          # below governs the whole-frame share.
+BODYPART_CROP_JITTER=50                   # +/- px jitter around the centroid
+FG_START_EPOCH=0                          # crops active from epoch 0
 
-# Curriculum (STANDARD for field-of-view crops): whole-frame (resize, no mask)
-# probability cosine-decays from START to END over the schedule; otherwise a
-# part-centered crop. Keeps a global whole-fly view early and a nonzero floor.
-CURRICULUM_START_PROB=1.0     # pure whole-frame warmup level
-CURRICULUM_END_PROB=0.05      # whole-frame floor (global-consistency regularizer)
-CURRICULUM_WARMUP_EPOCHS=5    # epochs held at 100% whole frame
-CURRICULUM_DECAY_EPOCHS=80    # floor reached here (N_EPOCHS - 10), held afterwards
-CURRICULUM_DECAY_TYPE="cosine"
-
-# Warmup preprocess = whole frame resized to 256 (easy global stage).
+# crop_size is the zoom window taken from the native frame; load_size / preprocess
+# are only used by the (never-taken) whole-frame path.
 PREPROCESS="resize"
 LOAD_SIZE=256
 CROP_SIZE=256
@@ -101,8 +94,8 @@ mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "$WANDB_DIR" "$OUT_BASEDIR"
 export WANDB_DIR
 
 cd "$PROJECT_ROOT"
-echo "ARM: body part '$PART'  (mask=$PART_MASK_DIRNAME, periphery=$PERIPHERY_POWER, "
-echo "     warmup=$FG_START_EPOCH epochs full-image, then native part crops, batch=$BATCH_SIZE)"
+echo "ARM: body part '$PART'  (mask=$PART_MASK_DIRNAME, centroid crop +/-${BODYPART_CROP_JITTER}px,"
+echo "     B mirrors the A window, no curriculum, batch=$BATCH_SIZE)"
 echo "Training starting at $(date)"
 
 python -u "$TRAINING_SCRIPT_PATH" \
@@ -126,14 +119,10 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --crop_size "$CROP_SIZE" \
     --load_size "$LOAD_SIZE" \
     --foreground_crop \
+    --bodypart_crop \
     --a_mask_dirname "$PART_MASK_DIRNAME" \
-    --foreground_periphery_power "$PERIPHERY_POWER" \
+    --bodypart_crop_jitter "$BODYPART_CROP_JITTER" \
     --foreground_crop_start_epoch "$FG_START_EPOCH" \
-    --curriculum_full_image_start_prob "$CURRICULUM_START_PROB" \
-    --curriculum_full_image_end_prob "$CURRICULUM_END_PROB" \
-    --curriculum_full_image_warmup_epochs "$CURRICULUM_WARMUP_EPOCHS" \
-    --curriculum_full_image_decay_epochs "$CURRICULUM_DECAY_EPOCHS" \
-    --curriculum_decay_type "$CURRICULUM_DECAY_TYPE" \
     --lr_policy "$LR_POLICY"
 
 echo "Training ends at $(date)"
