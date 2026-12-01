@@ -147,6 +147,9 @@ echo "Array task ${{SLURM_ARRAY_TASK_ID}} of job ${{SLURM_ARRAY_JOB_ID}} on $(ho
 spack load ffmpeg
 conda activate poseforge
 
+# Let the allocator grow/shrink segments so fragmentation is less likely to OOM.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 project_root="/home/$USER/poseforge"
 runner="{runner_rel}"
 manifest="{manifest_path}"
@@ -171,7 +174,7 @@ for (( i=start; i<end; i++ )); do
         --checkpoint-path "$checkpoint" \\
         --primary-image-dir "$primary_image_dir" \\
         --output-basedir "$output_basedir" \\
-        --patch-batch-size 1024 \\
+        --patch-batch-size 256 \\
         --weight-type cosine \\
         --randomize-seams \\
         --seed 0 \\

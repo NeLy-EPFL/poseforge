@@ -200,11 +200,76 @@ def stack_buffers_for_stem(
     return np.concatenate(channels, axis=-1)
 
 
+# Smallest tile batch the OOM backoff will fall to before giving up. Below this a
+# checkpoint genuinely cannot run on the GPU and should fail loudly.
+MINIMUM_PATCH_BATCH_SIZE = 16
+
+
+def _is_cuda_out_of_memory(error: BaseException) -> bool:
+    """True for a CUDA out-of-memory error, however the torch build spells it.
+
+    Newer torch raises ``torch.AcceleratorError: CUDA error: out of memory``,
+    older builds ``torch.cuda.OutOfMemoryError`` / a ``RuntimeError`` whose message
+    contains "out of memory". All subclass ``RuntimeError``, so match on the text.
+    """
+    return "out of memory" in str(error).lower()
+
+
+def stylize_frame_with_oom_backoff(
+    inference_pipeline,
+    stacked_frame: np.ndarray,
+    patch_batch_size: int,
+    weight_type: str,
+    y_phase: int,
+    x_phase: int,
+) -> tuple[np.ndarray, int]:
+    """Tile-stylize one frame, halving the tile batch on CUDA OOM and retrying.
+
+    Heavier checkpoints (more buffers -> larger ``input_nc``, or a larger trained
+    tile size) need more memory per generator forward pass. Rather than pick one
+    tile batch that is safe for the heaviest model (and wasteful for the lightest),
+    we start at ``patch_batch_size`` and, on a CUDA out-of-memory error, free the
+    cache and retry at half the batch, down to ``MINIMUM_PATCH_BATCH_SIZE``.
+
+    Returns the translated frame and the tile batch that actually succeeded, so the
+    caller can keep using the smaller size for the rest of that checkpoint's frames
+    instead of paying the OOM penalty on every one.
+    """
+    current_patch_batch_size = patch_batch_size
+    while True:
+        try:
+            translated = stylize_frame_tiled_stacked(
+                inference_pipeline=inference_pipeline,
+                stacked_frame=stacked_frame,
+                patch_batch_size=current_patch_batch_size,
+                weight_type=weight_type,
+                y_phase=y_phase,
+                x_phase=x_phase,
+            )
+            return translated, current_patch_batch_size
+        except RuntimeError as error:
+            if (
+                not _is_cuda_out_of_memory(error)
+                or current_patch_batch_size <= MINIMUM_PATCH_BATCH_SIZE
+            ):
+                raise
+            torch.cuda.empty_cache()
+            reduced_patch_batch_size = max(
+                MINIMUM_PATCH_BATCH_SIZE, current_patch_batch_size // 2
+            )
+            logging.warning(
+                "CUDA out of memory at patch_batch_size=%d; retrying at %d.",
+                current_patch_batch_size,
+                reduced_patch_batch_size,
+            )
+            current_patch_batch_size = reduced_patch_batch_size
+
+
 def run_multiprior_tiled_inference_test_set(
     checkpoint_path: str,
     primary_image_dir: str,
     output_basedir: str,
-    patch_batch_size: int = 1024,
+    patch_batch_size: int = 256,
     weight_type: str = "cosine",
     randomize_seams: bool = True,
     seed: int | None = 0,
@@ -226,7 +291,10 @@ def run_multiprior_tiled_inference_test_set(
             ``translated_<model>_epoch<epoch>/`` is created, holding one translated
             ``<stem>.<ext>`` per test image.
         patch_batch_size: Tiles per generator forward pass (must be > 0; the
-            automatic probe is unavailable on the multi-channel path).
+            automatic probe is unavailable on the multi-channel path). This is the
+            STARTING batch: on a CUDA out-of-memory error it is halved and retried
+            (down to MINIMUM_PATCH_BATCH_SIZE), so heavier checkpoints (more
+            buffers / larger tiles) self-tune instead of crashing.
         weight_type: Tile blending weights ("uniform", "cosine", "gaussian",
             "pyramid").
         randomize_seams: Randomize tile seam locations per image.
@@ -294,6 +362,9 @@ def run_multiprior_tiled_inference_test_set(
 
     num_written = 0
     num_skipped = 0
+    # Ratchets down (and stays down) if a frame hits CUDA OOM, so the heavier
+    # checkpoints pay the backoff cost once rather than on every frame.
+    effective_patch_batch_size = patch_batch_size
     for stem in stems:
         output_path = output_dir / f"{stem}.{extension}"
         if no_override and output_path.is_file():
@@ -322,10 +393,10 @@ def run_multiprior_tiled_inference_test_set(
             y_phase = 0
             x_phase = 0
 
-        translated = stylize_frame_tiled_stacked(
+        translated, effective_patch_batch_size = stylize_frame_with_oom_backoff(
             inference_pipeline=inference_pipeline,
             stacked_frame=stacked_frame,
-            patch_batch_size=patch_batch_size,
+            patch_batch_size=effective_patch_batch_size,
             weight_type=weight_type,
             y_phase=y_phase,
             x_phase=x_phase,

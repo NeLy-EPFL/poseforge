@@ -38,12 +38,15 @@ spack load ffmpeg
 conda activate poseforge
 cd "/home/$USER/poseforge"
 
+# Let the allocator grow/shrink segments so fragmentation is less likely to OOM.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 echo "Start at $(date)"
 python -u scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_test_set.py \
     --checkpoint-path "$checkpoint" \
     --primary-image-dir "$primary_image_dir" \
     --output-basedir "$output_basedir" \
-    --patch-batch-size 1024 \
+    --patch-batch-size 256 \
     --weight-type cosine \
     --randomize-seams \
     --seed 0 \
