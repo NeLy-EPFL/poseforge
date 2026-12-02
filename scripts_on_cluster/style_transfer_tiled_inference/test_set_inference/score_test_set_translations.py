@@ -44,7 +44,15 @@ This script detects the actual frame height and scales every pixel constant from
 that reference, so it is correct whatever resolution the test set was extracted
 at.
 
-Run ON THE CLUSTER (poseforge env, one GPU). DINOv2 weights are fetched via
+Parallel on the cluster: for a big campaign, run this as a Slurm array of GPU
+shards (``--num-shards N --shard-index i``). Each shard scores a disjoint strided
+slice of the checkpoints and writes ONE JSON per checkpoint into a shared
+``per_checkpoint/`` dir, skipping any that already exist -- so it is resume-safe
+and never overwrites a finished score. A final ``--reduce-only`` pass aggregates
+those JSONs into the ranking. ``--num-shards 1`` (the default) scores everything
+in one job, then reduces.
+
+Run ON THE CLUSTER (poseforge env, GPU). DINOv2 weights are fetched via
 torch.hub the first time -- warm that cache ON THE LOGIN NODE first (compute
 nodes have no internet); see the scoring README.
 """
@@ -355,7 +363,85 @@ def parse_translated_folder_name(folder_name: str) -> tuple[str, int] | None:
 
 
 # -----------------------------------------------------------------------------
-# Main scoring routine.
+# Per-checkpoint scoring.
+# -----------------------------------------------------------------------------
+def checkpoint_metrics_path(metrics_out_dir: Path, condition: str, epoch: int) -> Path:
+    return metrics_out_dir / f"{condition}_epoch{epoch}.json"
+
+
+def score_one_checkpoint(
+    folder: Path,
+    segmentation_dir: Path,
+    model: torch.nn.Module,
+    device: str,
+    real_cls: np.ndarray,
+    real_fine: np.ndarray,
+    cls_subset_size: int,
+    fine_subset_size: int,
+    dino_batch_size: int,
+    seed: int,
+    kernels_holder: list,
+) -> dict | None:
+    """Metrics for one ``translated_*`` folder, or None if nothing to score.
+
+    ``kernels_holder`` is a one-element list caching the resolution-scaled leg
+    kernels across checkpoints within a run (all frames share a resolution).
+    """
+    condition, epoch = parse_translated_folder_name(folder.name)
+    translated_paths = sorted(folder.glob("*.png"))
+    if not translated_paths:
+        return None
+
+    leg_scores: list[float] = []
+    output_crops: list[np.ndarray] = []
+    missing_segmentation = 0
+    for translated_path in translated_paths:
+        segmentation_path = segmentation_dir / (translated_path.stem + ".png")
+        if not segmentation_path.exists():
+            missing_segmentation += 1
+            continue
+        output_grayscale = read_image_grayscale(translated_path)
+        segmentation_grayscale = read_image_grayscale(segmentation_path)
+        if segmentation_grayscale.shape != output_grayscale.shape:
+            segmentation_grayscale = cv2.resize(
+                segmentation_grayscale,
+                (output_grayscale.shape[1], output_grayscale.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            )
+        if kernels_holder[0] is None:
+            kernels_holder[0] = LegMetricKernels(output_grayscale.shape[0])
+            print(
+                f"  leg-metric kernels scaled for {output_grayscale.shape[0]} px frames "
+                f"(body_open={kernels_holder[0].body_open.shape[0]}px)"
+            )
+        leg = leg_integrity_for_frame(segmentation_grayscale, output_grayscale, kernels_holder[0])
+        if leg is not None:
+            leg_scores.append(leg["leg_integrity"])
+        fly_mask = fly_mask_from_segmentation(segmentation_grayscale)
+        output_crops.append(bounding_box_crop_and_resize(output_grayscale, fly_mask))
+
+    if not output_crops:
+        return None
+
+    output_cls, output_fine = dino_features(model, output_crops, device, batch_size=dino_batch_size)
+    kid_cls = kernel_inception_distance(real_cls, output_cls, cls_subset_size, seed=seed)
+    kid_fine = kernel_inception_distance(
+        real_fine, output_fine, min(fine_subset_size, len(output_fine)), seed=seed
+    )
+    return dict(
+        condition=condition,
+        epoch=epoch,
+        leg_integrity=float(np.mean(leg_scores)) if leg_scores else float("nan"),
+        kid_cls=kid_cls,
+        kid_fine=kid_fine,
+        num_frames=len(output_crops),
+        num_leg_frames=len(leg_scores),
+        missing_segmentation=missing_segmentation,
+    )
+
+
+# -----------------------------------------------------------------------------
+# Main driver: shard-aware scoring, then (optionally) reduce to a ranking.
 # -----------------------------------------------------------------------------
 def score_test_set_translations(
     translated_basedir: Path,
@@ -363,25 +449,47 @@ def score_test_set_translations(
     real_image_dir: Path | None = None,
     real_mask_dir: Path | None = None,
     output_dir: Path | None = None,
+    metrics_out_dir: Path | None = None,
+    shard_index: int = 0,
+    num_shards: int = 1,
+    write_ranking: bool = True,
+    reduce_only: bool = False,
     backbone: str = "dinov2_vitl14_reg",
     device: str = "cuda",
+    dino_batch_size: int = 64,
     cls_subset_size: int = 50,
     fine_subset_size: int = 500,
-    make_montages: bool = True,
+    make_plots: bool = True,
     seed: int = 0,
 ) -> None:
-    """Score and rank every ``translated_*`` folder under ``translated_basedir``.
+    """Score ``translated_*`` folders and rank the checkpoints.
 
-    Defaults for the companion folders are derived from the canonical dataset
-    layout written by ``extract_dataset_multiprior.py`` -- override them if your
-    tree differs. ``segmentation_dir`` holds the test-set ``testA_segmentation``
-    masks (paired to each translated frame by stem); ``real_image_dir`` is the
-    real test set ``testB`` for the realism KID.
+    Parallelism: each worker scores a disjoint STRIDED shard
+    (``folders[shard_index::num_shards]``, which interleaves heavy allpriors and
+    light imageonly checkpoints across shards) and writes ONE small JSON per
+    checkpoint into ``metrics_out_dir``; existing JSONs are skipped, so a
+    re-run fills only the gaps. The ranking is a separate REDUCE pass over those
+    JSONs (``--reduce-only``), so it sees every shard's results.
+
+    Single-GPU use still works: leave ``num_shards=1`` and ``write_ranking`` on,
+    and this scores everything then reduces in one go.
+
+    ``segmentation_dir`` holds the test-set ``testA_segmentation`` masks (paired
+    to each translated frame by stem); ``real_image_dir`` is the real test set
+    ``testB`` for the realism KID. Both are required unless ``--reduce-only``.
     """
     translated_basedir = Path(translated_basedir)
-    # The translated base lives at <dataset>/.../test_set_inference_translated, but
-    # the segmentation/real folders live next to the primary testA image folder,
-    # which we cannot infer from here -- so require/derive them explicitly.
+    output_dir = Path(output_dir) if output_dir is not None else translated_basedir / "scoring"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    metrics_out_dir = (
+        Path(metrics_out_dir) if metrics_out_dir is not None else output_dir / "per_checkpoint"
+    )
+    metrics_out_dir.mkdir(parents=True, exist_ok=True)
+
+    if reduce_only:
+        reduce_from_metrics_dir(metrics_out_dir, output_dir, make_plots=make_plots)
+        return
+
     if segmentation_dir is None or real_image_dir is None:
         raise SystemExit(
             "Pass --segmentation-dir (testA_segmentation) and --real-image-dir "
@@ -390,30 +498,12 @@ def score_test_set_translations(
     segmentation_dir = Path(segmentation_dir)
     real_image_dir = Path(real_image_dir)
     real_mask_dir = Path(real_mask_dir) if real_mask_dir is not None else None
-    output_dir = Path(output_dir) if output_dir is not None else translated_basedir / "scoring"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
     for required in (translated_basedir, segmentation_dir, real_image_dir):
         if not required.is_dir():
             raise SystemExit(f"Not a directory: {required}")
 
     np.random.seed(seed)
     torch.manual_seed(seed)
-
-    print(f"device={device} backbone={backbone}")
-    print(f"translated : {translated_basedir}")
-    print(f"segmentation: {segmentation_dir}")
-    print(f"real (testB): {real_image_dir}")
-    print(f"output     : {output_dir}")
-
-    model = load_backbone(backbone, device)
-
-    print("Computing real-reference DINOv2 features (testB) ...")
-    real_crops = real_reference_crops(real_image_dir, real_mask_dir)
-    if not real_crops:
-        raise SystemExit(f"No real images found under {real_image_dir}")
-    real_cls, real_fine = dino_features(model, real_crops, device)
-    print(f"  real crops: {len(real_crops)}")
 
     checkpoint_folders = sorted(
         folder
@@ -425,78 +515,85 @@ def score_test_set_translations(
             f"No translated_* folders under {translated_basedir}. "
             "Has the test-set inference run?"
         )
-    print(f"Found {len(checkpoint_folders)} checkpoint folder(s) to score.")
+    shard = checkpoint_folders[shard_index::num_shards]
+    print(f"device={device} backbone={backbone} batch={dino_batch_size}")
+    print(f"translated : {translated_basedir}")
+    print(f"output     : {output_dir}")
+    print(f"per-ckpt   : {metrics_out_dir}")
+    print(
+        f"shard {shard_index}/{num_shards}: {len(shard)} of {len(checkpoint_folders)} "
+        "checkpoint folder(s)"
+    )
 
-    metrics: dict[tuple[str, int], dict] = {}
-    worst_frames: dict[tuple[str, int], list] = {}
-    kernels: LegMetricKernels | None = None
+    model = load_backbone(backbone, device)
+    print("Computing real-reference DINOv2 features (testB) ...")
+    real_crops = real_reference_crops(real_image_dir, real_mask_dir)
+    if not real_crops:
+        raise SystemExit(f"No real images found under {real_image_dir}")
+    real_cls, real_fine = dino_features(model, real_crops, device, batch_size=dino_batch_size)
+    print(f"  real crops: {len(real_crops)}")
 
-    for folder in checkpoint_folders:
+    kernels_holder: list = [None]
+    scored = skipped = empty = 0
+    for folder in shard:
         condition, epoch = parse_translated_folder_name(folder.name)
-        translated_paths = sorted(folder.glob("*.png"))
-        if not translated_paths:
-            print(f"  [skip] {folder.name}: no PNGs")
+        out_path = checkpoint_metrics_path(metrics_out_dir, condition, epoch)
+        if out_path.exists():
+            skipped += 1
             continue
-
-        leg_scores = []
-        output_crops = []
-        per_frame = []
-        missing_segmentation = 0
-        for translated_path in translated_paths:
-            segmentation_path = segmentation_dir / (translated_path.stem + ".png")
-            if not segmentation_path.exists():
-                missing_segmentation += 1
-                continue
-            output_grayscale = read_image_grayscale(translated_path)
-            segmentation_grayscale = read_image_grayscale(segmentation_path)
-            if segmentation_grayscale.shape != output_grayscale.shape:
-                segmentation_grayscale = cv2.resize(
-                    segmentation_grayscale,
-                    (output_grayscale.shape[1], output_grayscale.shape[0]),
-                    interpolation=cv2.INTER_NEAREST,
-                )
-            if kernels is None:
-                kernels = LegMetricKernels(output_grayscale.shape[0])
-                print(
-                    f"  leg-metric kernels scaled for {output_grayscale.shape[0]} px frames "
-                    f"(body_open={kernels.body_open.shape[0]}px)"
-                )
-            leg = leg_integrity_for_frame(segmentation_grayscale, output_grayscale, kernels)
-            if leg is not None:
-                leg_scores.append(leg["leg_integrity"])
-                per_frame.append((translated_path.name, leg, output_grayscale))
-            fly_mask = fly_mask_from_segmentation(segmentation_grayscale)
-            output_crops.append(bounding_box_crop_and_resize(output_grayscale, fly_mask))
-
-        if not output_crops:
-            print(f"  [skip] {folder.name}: no paired segmentation frames")
+        result = score_one_checkpoint(
+            folder, segmentation_dir, model, device, real_cls, real_fine,
+            cls_subset_size, fine_subset_size, dino_batch_size, seed, kernels_holder,
+        )
+        if result is None:
+            empty += 1
+            print(f"  [skip] {folder.name}: no paired frames")
             continue
-
-        output_cls, output_fine = dino_features(model, output_crops, device)
-        kid_cls = kernel_inception_distance(real_cls, output_cls, cls_subset_size, seed=seed)
-        kid_fine = kernel_inception_distance(
-            real_fine, output_fine, min(fine_subset_size, len(output_fine)), seed=seed
+        # Atomic write so a killed job never leaves a half-written JSON behind.
+        temporary = out_path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(result, indent=2))
+        temporary.replace(out_path)
+        scored += 1
+        note = (
+            f" (missing seg: {result['missing_segmentation']})"
+            if result["missing_segmentation"]
+            else ""
         )
-        mean_leg_integrity = float(np.mean(leg_scores)) if leg_scores else float("nan")
-
-        metrics[(condition, epoch)] = dict(
-            leg_integrity=mean_leg_integrity,
-            kid_cls=kid_cls,
-            kid_fine=kid_fine,
-            num_frames=len(output_crops),
-            num_leg_frames=len(leg_scores),
-            missing_segmentation=missing_segmentation,
-        )
-        per_frame.sort(key=lambda item: item[1]["leg_integrity"])
-        worst_frames[(condition, epoch)] = per_frame[:3]
-        note = f" (missing seg: {missing_segmentation})" if missing_segmentation else ""
         print(
-            f"  {condition:28s} ep{epoch:<4d} legInt={mean_leg_integrity:.3f} "
-            f"KIDfine={kid_fine:8.1f} KIDcls={kid_cls:8.1f}{note}"
+            f"  {condition:28s} ep{epoch:<4d} legInt={result['leg_integrity']:.3f} "
+            f"KIDfine={result['kid_fine']:8.1f} KIDcls={result['kid_cls']:8.1f}{note}"
         )
 
+    print(f"\nShard {shard_index}/{num_shards} done: scored {scored}, skipped {skipped}, empty {empty}.")
+    if write_ranking:
+        reduce_from_metrics_dir(metrics_out_dir, output_dir, make_plots=make_plots)
+
+
+def reduce_from_metrics_dir(
+    metrics_out_dir: Path, output_dir: Path, make_plots: bool = True
+) -> None:
+    """Aggregate all per-checkpoint JSONs into metrics.json + the ranking."""
+    metrics_out_dir = Path(metrics_out_dir)
+    metric_keys = (
+        "leg_integrity",
+        "kid_cls",
+        "kid_fine",
+        "num_frames",
+        "num_leg_frames",
+        "missing_segmentation",
+    )
+    metrics: dict[tuple[str, int], dict] = {}
+    for json_path in sorted(metrics_out_dir.glob("*.json")):
+        record = json.loads(json_path.read_text())
+        metrics[(record["condition"], int(record["epoch"]))] = {
+            key: record[key] for key in metric_keys
+        }
     if not metrics:
-        raise SystemExit("No checkpoint produced metrics (no paired frames?).")
+        raise SystemExit(
+            f"No per-checkpoint metrics under {metrics_out_dir}. Run the scoring "
+            "shards first."
+        )
+    print(f"Reducing {len(metrics)} per-checkpoint metric file(s).")
 
     metrics_path = output_dir / "metrics.json"
     json.dump(
@@ -504,18 +601,15 @@ def score_test_set_translations(
         metrics_path.open("w"),
         indent=2,
     )
-
     ranking = rank_by_sum_of_positions(metrics)
     ranking_path = output_dir / "ranking.json"
     json.dump(ranking, ranking_path.open("w"), indent=2)
     write_ranking_csv(ranking, output_dir / "ranking.csv")
-
-    if make_montages:
+    if make_plots:
         try:
-            write_plots_and_montages(metrics, worst_frames, output_dir)
-        except Exception as error:  # plotting is a nicety, never fail the scoring
+            write_plots(metrics, output_dir)
+        except Exception as error:  # plotting is a nicety, never fail the reduce
             print(f"  [warn] plotting skipped: {error}")
-
     print(f"\nSaved metrics -> {metrics_path}")
     print(f"Saved ranking -> {ranking_path} (+ ranking.csv)")
 
@@ -588,15 +682,14 @@ def write_ranking_csv(ranking: list[dict], csv_path: Path) -> None:
     csv_path.write_text("\n".join(lines) + "\n")
 
 
-def write_plots_and_montages(
+def write_plots(
     metrics: dict[tuple[str, int], dict],
-    worst_frames: dict[tuple[str, int], list],
     output_dir: Path,
 ) -> None:
-    """Per-condition curves, a realism-vs-legs Pareto, and best/worst montages.
+    """Per-condition curves vs epoch and a realism-vs-legs Pareto.
 
-    Montages show the RAW translated crops (no overlays), per the preference set
-    when we reviewed leg-integrity examples earlier.
+    (Per-frame montages are the job of the interactive selection page --
+    ``selection_viewer/`` -- which reads the same ranking.json.)
     """
     import matplotlib
 
@@ -659,25 +752,6 @@ def write_plots_and_montages(
     figure.tight_layout()
     figure.savefig(output_dir / "pareto.png", dpi=130)
     plt.close(figure)
-
-    # Best vs worst checkpoint by leg integrity: their worst 3 frames, raw.
-    best_key = max(metrics, key=lambda key: metrics[key]["leg_integrity"])
-    worst_key = min(metrics, key=lambda key: metrics[key]["leg_integrity"])
-    for tag, key in [("best_leg_integrity", best_key), ("worst_leg_integrity", worst_key)]:
-        frames = worst_frames.get(key, [])
-        if not frames:
-            continue
-        figure, axes = plt.subplots(1, len(frames), figsize=(3.0 * len(frames), 3.2))
-        axes = np.array(axes).reshape(-1)
-        for axis in axes:
-            axis.axis("off")
-        for axis, (frame_name, leg, output_grayscale) in zip(axes, frames):
-            axis.imshow(output_grayscale, cmap="gray")
-            axis.set_title(f"legInt={leg['leg_integrity']:.2f}", fontsize=8)
-        figure.suptitle(f"{tag}: {key[0]} ep{key[1]} (raw worst-3 frames)", fontsize=10)
-        figure.tight_layout()
-        figure.savefig(output_dir / f"montage_{tag}.png", dpi=110, bbox_inches="tight")
-        plt.close(figure)
 
 
 if __name__ == "__main__":

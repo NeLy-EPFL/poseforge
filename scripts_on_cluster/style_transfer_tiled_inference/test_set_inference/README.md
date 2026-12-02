@@ -90,9 +90,13 @@ every checkpoint on two complementary, unsupervised axes and ranks them by
   fewer missing legs / less background haze. (Content/pose-fidelity IoU is
   deliberately **not** scored — it rewarded a barely-translated synthetic look.)
 
-It's **one GPU job**: DINOv2 and the real-reference features load once, then
-every checkpoint folder is scored in a loop. The leg-metric morphology
-auto-scales to the detected frame resolution.
+The leg-metric morphology auto-scales to the detected frame resolution.
+
+**Resume-safe / never overwrites finished work.** Scoring writes **one small
+JSON per checkpoint** under `scoring/per_checkpoint/` and **skips any that
+already exist**, so re-running only fills gaps. The ranking is a separate reduce
+pass over those JSONs — the scoring shards pass `--no-write-ranking` and never
+touch `ranking.json`.
 
 **First, warm the DINOv2 hub cache on the LOGIN NODE** (compute nodes have no
 internet; the weights download once into the shared `~/.cache/torch/hub`):
@@ -102,17 +106,35 @@ conda activate poseforge
 python -c "import torch; torch.hub.load('facebookresearch/dinov2','dinov2_vitl14_reg',trust_repo=True)"
 ```
 
-**Then submit the scoring job:**
+**Parallel (recommended for a big campaign):** a Slurm array of GPU shards, then
+a tiny reduce. Each shard scores a disjoint strided slice; `--no-override`-style
+resume means a timed-out or re-submitted array just fills gaps.
 
 ```bash
-sbatch scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/run_scoring.sbatch
+sbatch scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/run_scoring_array.sbatch
+# note the array job id it prints, then chain the reduce so it runs on success:
+sbatch --dependency=afterok:<array_job_id> \
+    scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/run_scoring_reduce.sbatch
 ```
 
-Outputs land in `test_set_inference_translated/scoring/`: `metrics.json`,
-`ranking.json` + `ranking.csv` (the sum-of-positions table), and
-`curves.png` / `pareto.png` / `montage_*.png`. Edit the `testB` /
+The array is `--array=0-15%8` (16 shards, 8 GPUs at once); `NUM_SHARDS` in the
+script **must match** the array width. The reduce is GPU-free and takes seconds —
+you can equally run it on the login node:
+
+```bash
+python scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/score_test_set_translations.py \
+    --translated-basedir /work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/test_set_inference_translated \
+    --reduce-only
+```
+
+**Simple (one GPU, slower):** `run_scoring.sbatch` scores everything in one job
+then reduces — same resume-safety, just no parallelism.
+
+Outputs land in `test_set_inference_translated/scoring/`: `per_checkpoint/`
+(one JSON each), `metrics.json`, `ranking.json` + `ranking.csv` (the
+sum-of-positions table), and `curves.png` / `pareto.png`. Edit the `testB` /
 `testA_segmentation` paths at the top of the sbatch if your dataset tree
-differs.
+differs. (Per-frame montages are the job of the selection page below.)
 
 ## Interactive model-selection page (offline, no server)
 

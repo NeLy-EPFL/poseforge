@@ -1,8 +1,14 @@
 #!/bin/bash -l
 #
 # Score every checkpoint's translated TEST SET and rank the checkpoints.
-# ONE GPU job: DINOv2 loads once, the real-reference (testB) features are
-# computed once, then every translated_* folder is scored in a loop.
+# ONE GPU job (the SIMPLE, SLOWER path): DINOv2 loads once, then every
+# translated_* folder is scored in a loop and a ranking is written at the end.
+# For a big campaign (~1000 checkpoints) prefer the PARALLEL path instead:
+# run_scoring_array.sbatch + run_scoring_reduce.sbatch.
+#
+# Resume-safe: writes one JSON per checkpoint under <output>/per_checkpoint/ and
+# skips any that already exist, so a re-run only fills gaps and never overwrites
+# a finished score.
 #
 # Usage (after the test-set inference has produced translated_* folders):
 #   sbatch scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/run_scoring.sbatch
@@ -48,7 +54,7 @@ python -u scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/s
     --output-dir "$output_dir" \
     --backbone dinov2_vitl14_reg \
     --device cuda \
-    --make-montages
+    --dino-batch-size 64
 echo "End at $(date)"
 
 echo "Scoring outputs:"
