@@ -1,0 +1,86 @@
+{
+  "description": "Final selection of style-transfer (CUT) checkpoints to use as synthetic style variants for contrastive pretraining. Each checkpoint, run over the simulation renders, produces one style variant; contrastive training then pulls variants of the same frame together to learn style-invariant features.",
+  "campaign": "20261125_multiprior_conditions",
+  "checkpoints_basedir": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints",
+  "checkpoint_path_pattern": "{checkpoints_basedir}/{run}/{run}/{epoch}_net_G.pth",
+  "order": "best_first (variant 0 = rank 1); provisional order kept from the candidate grid. atomic_batch_n_variants takes the first N.",
+  "num_models": 8,
+  "dropped": [
+    {
+      "run": "20261125_165723_curriculum_allpriors",
+      "epoch": 105,
+      "note": "removed from the 9 candidates during visual review"
+    }
+  ],
+  "runner_by_condition": {
+    "imageonly": "scripts_on_cluster/style_transfer_tiled_inference/run_tiled_inference_all_simulations.py",
+    "allpriors": "scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+  },
+  "note_for_inference": "gen_batch_scripts.py currently hardcodes `jobs` and points checkpoints_basedir at the old 20260615_ablation campaign and the image-only runner. Repoint it at the campaign above and select the runner per model by `condition` (imageonly -> plain runner, allpriors -> multiprior runner).",
+  "models": [
+    {
+      "rank": 1,
+      "run": "20261125_165711_randomcrop_imageonly",
+      "epoch": 207,
+      "condition": "imageonly",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/207_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 2,
+      "run": "20261125_165711_randomcrop_allpriors",
+      "epoch": 118,
+      "condition": "allpriors",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/118_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 3,
+      "run": "20261125_165711_randomcrop_allpriors",
+      "epoch": 35,
+      "condition": "allpriors",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/35_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 4,
+      "run": "20261125_165711_randomcrop_imageonly",
+      "epoch": 172,
+      "condition": "imageonly",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/172_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 5,
+      "run": "20261125_165711_randomcrop_imageonly",
+      "epoch": 191,
+      "condition": "imageonly",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/191_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 6,
+      "run": "20261125_165711_randomcrop_allpriors",
+      "epoch": 252,
+      "condition": "allpriors",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/252_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 7,
+      "run": "20261125_165711_randomcrop_imageonly",
+      "epoch": 129,
+      "condition": "imageonly",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/129_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_tiled_inference_all_simulations.py"
+    },
+    {
+      "rank": 8,
+      "run": "20261125_165711_randomcrop_allpriors",
+      "epoch": 11,
+      "condition": "allpriors",
+      "checkpoint_path": "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/11_net_G.pth",
+      "runner": "scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+    }
+  ]
+}

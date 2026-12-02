@@ -1,27 +1,28 @@
-# Flybody
-20260425_082514_lamG01_bs4_ngf48_flybody_gray:
-334
-788
-20260425_082346_lamG1_bs4_ngf32_flybody_gray
-609
-991
-20260425_082309_lamG02_bs4_ngf16_flybody_gray
-961
-831
-20260425_082136_lamG01_bs4_ngf322_flybody_gray
-665
-750
+# Final selection of style-transfer (CUT) checkpoints for contrastive pretraining variants.
+# Authoritative machine-readable copy: selected_style_transfer_models.json
+# Campaign: 20261125_multiprior_conditions
+# checkpoints_basedir: /work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints
+# Checkpoint path pattern: <checkpoints_basedir>/<run>/<run>/<epoch>_net_G.pth
+# Order = best first (variant 0 = rank 1). 8 models; curriculum_allpriors e105 was dropped.
+# condition: imageonly -> run_tiled_inference_all_simulations.py
+#            allpriors -> run_multiprior_tiled_inference_all_simulations.py
+#
+# rank  run                                       epoch  condition
+1     20261125_165711_randomcrop_imageonly      207    imageonly
+2     20261125_165711_randomcrop_allpriors      118    allpriors
+3     20261125_165711_randomcrop_allpriors      35     allpriors
+4     20261125_165711_randomcrop_imageonly      172    imageonly
+5     20261125_165711_randomcrop_imageonly      191    imageonly
+6     20261125_165711_randomcrop_allpriors      252    allpriors
+7     20261125_165711_randomcrop_imageonly      129    imageonly
+8     20261125_165711_randomcrop_allpriors      11     allpriors
 
-# NMF
-20260425_082449_lamG01_bs4_ngf48_gray:
-368
-20260425_082410_lamG1_bs4_ngf32_gray:
-706
-798
-986
-20260425_082246_lamG02_bs4_ngf16_gray:
-786
-816
-20260425_082208_lamG01_bs4_ngf32_gray:
-976
-740
+# Full checkpoint paths (same order):
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/207_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/118_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/35_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/172_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/191_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/252_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_imageonly/20261125_165711_randomcrop_imageonly/129_net_G.pth
+/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/checkpoints/20261125_165711_randomcrop_allpriors/20261125_165711_randomcrop_allpriors/11_net_G.pth
