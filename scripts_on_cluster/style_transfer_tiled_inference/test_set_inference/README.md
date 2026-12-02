@@ -113,3 +113,43 @@ Outputs land in `test_set_inference_translated/scoring/`: `metrics.json`,
 `curves.png` / `pareto.png` / `montage_*.png`. Edit the `testB` /
 `testA_segmentation` paths at the top of the sbatch if your dataset tree
 differs.
+
+## Interactive model-selection page (offline, no server)
+
+`selection_viewer/build_selection_bundle.py` turns the scoring output into a
+tiny, self-contained web page you open locally to pick a checkpoint: an
+interactive **realism-vs-leg-integrity Pareto** where **clicking a point shows
+that checkpoint's 10 sample frames** (two rows of five).
+
+It never copies the full image set. On the cluster it reads only **10 fixed,
+evenly-spaced test stems per checkpoint** (the *same* stems for every checkpoint,
+so montages are comparable frame-for-frame), downsamples them to ~256 px, and
+tiles each checkpoint into one ~0.1 MB montage JPEG. For ~1000 checkpoints that's
+~100 MB total to `rsync` — vs ~50-150 GB for the full lossless set. CPU-only and
+light (~10 image decodes per checkpoint), so it runs on a login node or a short
+`srun`; no GPU.
+
+**Build the bundle (on the cluster, after scoring):**
+
+```bash
+conda activate poseforge
+python scripts_on_cluster/style_transfer_tiled_inference/test_set_inference/selection_viewer/build_selection_bundle.py \
+    --translated-basedir /work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/test_set_inference_translated
+```
+
+(`--ranking-json` defaults to `<translated-basedir>/scoring/ranking.json`;
+`--output-bundle` defaults to `<translated-basedir>/selection_bundle`.)
+
+**Copy it down and open it (on your laptop):**
+
+```bash
+rsync -av <cluster>:/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions/test_set_inference_translated/selection_bundle/ ~/Downloads/selection_bundle/
+open ~/Downloads/selection_bundle/index.html
+```
+
+The page (`index.html` + `selection_data.js` + `selection_thumbs/`) is fully
+static: the Pareto is driven by the small `ranking.json` metrics; montages are
+local files loaded only when you click. The x axis switches between fine-feature
+KID, whole-fly KID, and overall sum-of-positions; a toggle collapses to the best
+epoch per condition (handy when the sweep has many checkpoints). It needs
+internet only for the Plotly library (loaded from a CDN).

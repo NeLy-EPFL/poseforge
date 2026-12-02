@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>CUT checkpoint selection</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.0/plotly.min.js"></script>
+<script src="selection_data.js"></script>
+<style>
+  :root {
+    --bg: #0f1116; --panel: #171a21; --ink: #e8eaed; --muted: #9aa0a6;
+    --line: #2a2f3a; --accent: #6ea8fe;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header { padding: 14px 18px; border-bottom: 1px solid var(--line); }
+  header h1 { margin: 0 0 4px; font-size: 16px; font-weight: 600; }
+  header p { margin: 0; color: var(--muted); font-size: 12.5px; }
+  .controls { margin-top: 8px; display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  .controls label { font-size: 12.5px; color: var(--muted); }
+  select {
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 8px; font-size: 12.5px;
+  }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 0; height: calc(100vh - 84px); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; height: auto; } #plot { height: 56vh; } }
+  #plot { width: 100%; height: 100%; }
+  #panel { border-left: 1px solid var(--line); padding: 14px 16px; overflow: auto; }
+  #panel .hint { color: var(--muted); font-size: 13px; }
+  #caption { font-size: 13.5px; line-height: 1.5; margin: 0 0 10px; }
+  #caption b { color: var(--accent); }
+  #caption .metrics { color: var(--muted); font-size: 12.5px; margin-top: 4px; }
+  #montage { width: 100%; border: 1px solid var(--line); border-radius: 8px; background: #000; display: none; }
+  .pill { display: inline-block; padding: 1px 7px; border-radius: 999px; background: #22303f;
+          color: var(--accent); font-size: 11.5px; margin-left: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CUT checkpoint selection &mdash; realism vs leg integrity</h1>
+  <p>Each point is one checkpoint. Top-right is best: higher leg integrity (fewer missing legs / less fog)
+     and better realism. Click a point to see its 10 fixed sample frames. Color = condition.</p>
+  <div class="controls">
+    <label>x axis:
+      <select id="xmetric">
+        <option value="kid_fine">fine-feature KID (realism)</option>
+        <option value="kid_cls">whole-fly KID (realism)</option>
+        <option value="sum_positions">sum of positions (overall rank)</option>
+      </select>
+    </label>
+    <label><input type="checkbox" id="best-only" /> best epoch per condition only</label>
+  </div>
+</header>
+<main>
+  <div id="plot"></div>
+  <div id="panel">
+    <p id="caption" class="hint">Loading&hellip; click a point on the left.</p>
+    <img id="montage" alt="selected checkpoint sample frames" />
+  </div>
+</main>
+<script>
+(function () {
+  var DATA = (window.SELECTION_DATA || []).filter(function (d) {
+    return d.kid_fine != null && d.leg_integrity != null;
+  });
+  var STEMS = window.SELECTION_STEMS || [];
+  if (!DATA.length) {
+    document.getElementById("caption").textContent =
+      "No data: selection_data.js is empty or missing.";
+    return;
+  }
+
+  var X_LABEL = {
+    kid_fine: "fine-feature KID (realism &mdash; right = better)",
+    kid_cls: "whole-fly KID (realism &mdash; right = better)",
+    sum_positions: "sum of positions (overall &mdash; right = better)"
+  };
+  // Lower is better for all three x metrics, so reverse the x axis -> better on the right.
+  var plotEl = document.getElementById("plot");
+  var conditions = Array.from(new Set(DATA.map(function (d) { return d.condition; }))).sort();
+  var palette = ["#6ea8fe","#f6c177","#9ece6a","#f7768e","#bb9af7","#7dcfff",
+                 "#e0af68","#ff9e64","#73daca","#c0caf5","#ff007c","#2ac3de"];
+
+  function currentRows() {
+    if (!document.getElementById("best-only").checked) return DATA;
+    var best = {};
+    DATA.forEach(function (d) {
+      var k = d.condition;
+      if (!best[k] || (d.leg_integrity > best[k].leg_integrity)) best[k] = d;
+    });
+    return Object.keys(best).map(function (k) { return best[k]; });
+  }
+
+  function buildTraces(xKey) {
+    var rows = currentRows();
+    return conditions.map(function (cond, ci) {
+      var subset = rows.filter(function (d) { return d.condition === cond; })
+                       .sort(function (a, b) { return a.epoch - b.epoch; });
+      return {
+        type: "scatter", mode: "markers", name: cond,
+        x: subset.map(function (d) { return d[xKey]; }),
+        y: subset.map(function (d) { return d.leg_integrity; }),
+        marker: { size: 9, color: palette[ci % palette.length],
+                  line: { width: 0.5, color: "#0f1116" } },
+        customdata: subset.map(function (d) { return d; }),
+        text: subset.map(function (d) {
+          return "<b>" + d.condition + "</b> &middot; ep" + d.epoch +
+                 "<br>rank #" + d.rank + "  (sum " + d.sum_positions + ")" +
+                 "<br>legInt " + d.leg_integrity.toFixed(3) +
+                 "<br>KIDfine " + d.kid_fine.toFixed(1) +
+                 " &middot; KIDcls " + d.kid_cls.toFixed(1);
+        }),
+        hovertemplate: "%{text}<extra></extra>"
+      };
+    });
+  }
+
+  function layout(xKey) {
+    return {
+      paper_bgcolor: "#0f1116", plot_bgcolor: "#0f1116",
+      font: { color: "#e8eaed", size: 12 },
+      margin: { l: 56, r: 16, t: 10, b: 48 },
+      xaxis: { title: X_LABEL[xKey], gridcolor: "#2a2f3a", zeroline: false, autorange: "reversed" },
+      yaxis: { title: "leg integrity (higher = better)", gridcolor: "#2a2f3a", zeroline: false },
+      legend: { font: { size: 10 }, bgcolor: "rgba(0,0,0,0)" },
+      hoverlabel: { bgcolor: "#171a21", bordercolor: "#2a2f3a" }
+    };
+  }
+
+  function render() {
+    var xKey = document.getElementById("xmetric").value;
+    Plotly.react(plotEl, buildTraces(xKey), layout(xKey), { responsive: true, displayModeBar: false });
+    plotEl.removeAllListeners && plotEl.removeAllListeners("plotly_click");
+    plotEl.on("plotly_click", function (ev) {
+      if (ev.points && ev.points.length) select(ev.points[0].customdata);
+    });
+  }
+
+  function select(d) {
+    var cap = document.getElementById("caption");
+    cap.classList.remove("hint");
+    cap.innerHTML =
+      "<b>" + d.condition + "</b> &middot; epoch " + d.epoch +
+      "<span class='pill'>rank #" + d.rank + "</span>" +
+      "<div class='metrics'>leg integrity " + d.leg_integrity.toFixed(3) +
+      " &middot; fine KID " + d.kid_fine.toFixed(1) +
+      " &middot; whole-fly KID " + d.kid_cls.toFixed(1) +
+      " &middot; sum of positions " + d.sum_positions + "</div>" +
+      "<div class='metrics'>frames: " + STEMS.join(", ") + "</div>";
+    var img = document.getElementById("montage");
+    img.src = d.thumb;
+    img.style.display = "block";
+  }
+
+  document.getElementById("xmetric").addEventListener("change", render);
+  document.getElementById("best-only").addEventListener("change", render);
+  render();
+  // Preselect the best-ranked checkpoint so the panel is never empty.
+  var best = DATA.slice().sort(function (a, b) {
+    return (a.rank == null) - (b.rank == null) || a.rank - b.rank;
+  })[0];
+  if (best) select(best);
+})();
+</script>
+</body>
+</html>
