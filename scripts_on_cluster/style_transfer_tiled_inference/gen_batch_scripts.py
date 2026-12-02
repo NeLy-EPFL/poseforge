@@ -8,10 +8,11 @@ What changed vs. the old version (flagged in the scoring-session handoff):
   - Each model is dispatched to the correct runner by its `condition`:
         imageonly -> run_tiled_inference_all_simulations.py      (single gray video)
         allpriors -> run_multiprior_tiled_inference_all_simulations.py (stacked buffers)
-  - Work is sharded PER TRIAL (one job per checkpoint x trial directory) by
-    pointing simulations_basedir at the trial dir. This is the only sharding
-    scheme that works for BOTH runners (the multiprior runner has no
-    --simulation-name-glob), and it keeps per-job wall-time bounded.
+  - ONE job per checkpoint (8 jobs), each translating every subsegment under
+    SIMULATIONS_BASEDIR. Both runners handle the full tree directly (the plain
+    runner globs every subsegment; the multiprior runner takes
+    num_random_simulations=all), and --no-override makes a job resumable, so a
+    timeout just needs a resubmit rather than a fine-grained per-trial split.
 
 It also writes `variant_video_stems.json`: the 8 `translated_<run>_epoch<epoch>`
 video stems in rank order. Feed that list as the `models` argument of
@@ -103,20 +104,18 @@ def discover_trial_dirs() -> list[Path]:
     return trial_dirs
 
 
-def make_run_script(
-    template_str: str, model: dict, trial_dir: Path
-) -> None:
+def make_run_script(template_str: str, model: dict) -> None:
     run = model["run"]
     epoch = int(model["epoch"])
     rank = int(model["rank"])
     checkpoint_path = model["checkpoint_path"]
 
-    trial_name = trial_dir.name
-    sim_basedir = str(trial_dir)
-    out_basedir = str(STYLED_OUTPUT_BASEDIR / trial_name)
+    # One job per checkpoint: point both basedirs at the full tree.
+    sim_basedir = str(SIMULATIONS_BASEDIR)
+    out_basedir = str(STYLED_OUTPUT_BASEDIR)
     output_video_filename = variant_video_stem(rank, run, epoch) + ".mp4"
 
-    job_name = f"tiled_rank{rank:02d}_{run}_epoch{epoch}_{trial_name}"
+    job_name = f"tiled_rank{rank:02d}_{run}_epoch{epoch}"
     seed = BASE_SEED + rank
 
     script_str = (
@@ -158,7 +157,10 @@ def main() -> None:
     }
 
     trial_dirs = discover_trial_dirs()
-    print(f"Found {len(trial_dirs)} trial shard(s) under {SIMULATIONS_BASEDIR}")
+    print(
+        f"Found {len(trial_dirs)} trial(s) under {SIMULATIONS_BASEDIR}; "
+        "generating ONE job per checkpoint over all of them."
+    )
 
     n_written = 0
     for model in models:
@@ -168,9 +170,8 @@ def main() -> None:
                 f"Unknown condition {condition!r} for rank {model['rank']}; "
                 f"expected one of {sorted(templates)}."
             )
-        for trial_dir in trial_dirs:
-            make_run_script(templates[condition], model, trial_dir)
-            n_written += 1
+        make_run_script(templates[condition], model)
+        n_written += 1
 
     # Canonical variant-video stem list (rank order) for preextract's `models`.
     variant_stems = [
@@ -181,7 +182,7 @@ def main() -> None:
 
     print(
         f"{n_written} scripts written to {script_output_dir} "
-        f"({len(models)} checkpoints x {len(trial_dirs)} trials)."
+        f"(one per checkpoint; each covers all {len(trial_dirs)} trials)."
     )
     print(f"Variant stems (rank order) written to {variant_stems_out_path.name}:")
     for stem in variant_stems:
