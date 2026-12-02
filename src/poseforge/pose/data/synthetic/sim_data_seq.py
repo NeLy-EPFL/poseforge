@@ -226,7 +226,7 @@ class SimulatedDataSequence:
                     for i, frame_idx in enumerate(frame_indices):
                         input_map = seg_labels_ds[frame_idx, :, :]
                         input_map_prev = seg_labels_ds[max(0, frame_idx - 1), :, :]
-                        
+
                         # Defensively crop in case the stored map is larger than
                         # the declared original_image_size.
                         input_map = input_map[:orig_h, :orig_w]

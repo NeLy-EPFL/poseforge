@@ -8,12 +8,12 @@ What changed vs. the old version (flagged in the scoring-session handoff):
   - Each model is dispatched to the correct runner by its `condition`:
         imageonly -> run_tiled_inference_all_simulations.py      (single gray video)
         allpriors -> run_multiprior_tiled_inference_all_simulations.py (stacked buffers)
-  - ONE job per checkpoint (8 jobs), each translating every subsegment of the
-    trials matching TRIAL_GLOB under SIMULATIONS_BASEDIR. Both runners take that
-    glob as --simulation-name-glob (filtering on the top-level trial dir name),
-    so the sweep is restricted to a representative subset of trials instead of
-    the whole tree. --no-override makes a job resumable, so a timeout just needs
-    a resubmit rather than a fine-grained per-trial split.
+  - ONE job per (fly, checkpoint): FLIES x the selected checkpoints. Each job
+    translates one fly's trials, restricted via --simulation-name-glob
+    (f"BO_Gal4_fly{fly}_*", matched on the top-level trial dir name). Sharding by
+    fly keeps per-job wall-time bounded and runs the flies in parallel, while
+    FLIES also subsets the sweep (flies 1-4 by default). --no-override makes a
+    job resumable, so a timeout just needs a resubmit.
 
 It also writes `variant_video_stems.json`: the 8 `translated_<run>_epoch<epoch>`
 video stems in rank order. Feed that list as the `models` argument of
@@ -51,15 +51,21 @@ STYLED_OUTPUT_BASEDIR = Path(
     "/tiled_translated_videos"
 )
 
-# Trial subset. This fnmatch glob matches the top-level trial directory name
-# (e.g. "BO_Gal4_fly1_trial001") and is passed straight to BOTH runners as
-# --simulation-name-glob, so each one-job-per-checkpoint run only translates
-# subsegments of the matching trials. It also drives the discovery count below.
-# "BO_Gal4_fly[1-4]_*" restricts the sweep to flies 1-4 (the trials the old
-# cropped256 contrastive run used) — a style-invariance pretrain needs pose
-# diversity, which saturates well before "every experiment", so this is the main
-# lever for cutting inference + storage. Widen to "BO_Gal4_*" for the full tree.
-TRIAL_GLOB = "BO_Gal4_fly[1-4]_*"
+# Fly subset AND shard unit. One job is emitted per (fly, checkpoint): the job's
+# --simulation-name-glob is f"BO_Gal4_fly{fly}_*", so it only translates that
+# fly's trials. Flies 1-4 are the ones the old cropped256 contrastive run used —
+# a style-invariance pretrain needs pose diversity, which saturates well before
+# "every experiment", so restricting flies is the main lever for cutting
+# inference + storage. Sharding by fly (rather than one job over all flies) keeps
+# per-job wall-time bounded and lets the flies run in parallel. Add fly 5 here to
+# widen the sweep.
+FLIES = [1, 2, 3, 4]
+
+
+def fly_trial_glob(fly: int) -> str:
+    """fnmatch glob on the top-level trial dir name selecting one fly's trials."""
+    return f"BO_Gal4_fly{fly}_*"
+
 
 # Input video for the image-only models (also the multiprior "image" buffer, so
 # it is guaranteed present in every eligible subsegment of this campaign).
@@ -105,25 +111,33 @@ def discover_trial_dirs() -> list[Path]:
             "Edit the config at the top of this script (are you on the cluster?)."
         )
         sys.exit(1)
-    trial_dirs = sorted(p for p in SIMULATIONS_BASEDIR.glob(TRIAL_GLOB) if p.is_dir())
+    trial_dirs = sorted(
+        p
+        for fly in FLIES
+        for p in SIMULATIONS_BASEDIR.glob(fly_trial_glob(fly))
+        if p.is_dir()
+    )
     if not trial_dirs:
-        print(f"No trial directories matching {TRIAL_GLOB!r} under {SIMULATIONS_BASEDIR}")
+        globs = ", ".join(fly_trial_glob(fly) for fly in FLIES)
+        print(f"No trial directories matching any of [{globs}] under {SIMULATIONS_BASEDIR}")
         sys.exit(1)
     return trial_dirs
 
 
-def make_run_script(template_str: str, model: dict) -> None:
+def make_run_script(template_str: str, model: dict, fly: int) -> None:
     run = model["run"]
     epoch = int(model["epoch"])
     rank = int(model["rank"])
     checkpoint_path = model["checkpoint_path"]
 
-    # One job per checkpoint: point both basedirs at the full tree.
+    # One job per (fly, checkpoint): both runners discover subsegments under the
+    # full tree but are restricted to this fly's trials via --simulation-name-glob.
     sim_basedir = str(SIMULATIONS_BASEDIR)
     out_basedir = str(STYLED_OUTPUT_BASEDIR)
+    simulation_name_glob = fly_trial_glob(fly)
     output_video_filename = variant_video_stem(rank, run, epoch) + ".mp4"
 
-    job_name = f"tiled_rank{rank:02d}_{run}_epoch{epoch}"
+    job_name = f"tiled_rank{rank:02d}_{run}_epoch{epoch}_fly{fly}"
     seed = BASE_SEED + rank
 
     script_str = (
@@ -135,7 +149,7 @@ def make_run_script(template_str: str, model: dict) -> None:
         .replace("<<<OUTPUT_BASEDIR>>>", out_basedir)
         .replace("<<<INPUT_VIDEO_FILENAME>>>", IMAGEONLY_INPUT_VIDEO)
         .replace("<<<OUTPUT_VIDEO_FILENAME>>>", output_video_filename)
-        .replace("<<<SIMULATION_NAME_GLOB>>>", TRIAL_GLOB)
+        .replace("<<<SIMULATION_NAME_GLOB>>>", simulation_name_glob)
         .replace("<<<SEED>>>", str(seed))
     )
 
@@ -167,8 +181,10 @@ def main() -> None:
 
     trial_dirs = discover_trial_dirs()
     print(
-        f"Found {len(trial_dirs)} trial(s) under {SIMULATIONS_BASEDIR}; "
-        "generating ONE job per checkpoint over all of them."
+        f"Found {len(trial_dirs)} trial(s) across flies {FLIES} under "
+        f"{SIMULATIONS_BASEDIR}; generating ONE job per (fly, checkpoint) "
+        f"= {len(FLIES)} flies x {len(models)} checkpoints = "
+        f"{len(FLIES) * len(models)} jobs."
     )
 
     n_written = 0
@@ -179,8 +195,9 @@ def main() -> None:
                 f"Unknown condition {condition!r} for rank {model['rank']}; "
                 f"expected one of {sorted(templates)}."
             )
-        make_run_script(templates[condition], model)
-        n_written += 1
+        for fly in FLIES:
+            make_run_script(templates[condition], model, fly)
+            n_written += 1
 
     # Canonical variant-video stem list (rank order) for preextract's `models`.
     variant_stems = [
@@ -191,7 +208,8 @@ def main() -> None:
 
     print(
         f"{n_written} scripts written to {script_output_dir} "
-        f"(one per checkpoint; each covers all {len(trial_dirs)} trials)."
+        f"(one per (fly, checkpoint); {len(FLIES)} flies x {len(models)} "
+        f"checkpoints over {len(trial_dirs)} trials)."
     )
     print(f"Variant stems (rank order) written to {variant_stems_out_path.name}:")
     for stem in variant_stems:
