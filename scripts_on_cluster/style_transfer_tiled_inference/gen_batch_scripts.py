@@ -1,173 +1,198 @@
+"""Generate SLURM batch scripts that style-transfer the trainA simulation
+renders with the 8 selected CUT checkpoints, producing the per-variant videos
+that `preextract_atomic_batches.py` turns into the contrastive / joint dataset.
+
+What changed vs. the old version (flagged in the scoring-session handoff):
+  - Checkpoints are no longer hardcoded: the 8 selected models are read from
+    `selected_style_transfer_models.json` (authoritative, best-first).
+  - Each model is dispatched to the correct runner by its `condition`:
+        imageonly -> run_tiled_inference_all_simulations.py      (single gray video)
+        allpriors -> run_multiprior_tiled_inference_all_simulations.py (stacked buffers)
+  - Work is sharded PER TRIAL (one job per checkpoint x trial directory) by
+    pointing simulations_basedir at the trial dir. This is the only sharding
+    scheme that works for BOTH runners (the multiprior runner has no
+    --simulation-name-glob), and it keeps per-job wall-time bounded.
+
+It also writes `variant_video_stems.json`: the 8 `translated_<run>_epoch<epoch>`
+video stems in rank order. Feed that list as the `models` argument of
+preextract so the atomic batches pick up exactly these 8 variants, in order
+(atomic_batch_n_variants then takes the first N).
+
+Run this ON THE CLUSTER (where /work is mounted) from the repo root so the
+trial-directory discovery sees the real simulation tree.
+"""
+
 import json
-import os
 import sys
 from pathlib import Path
-from poseforge.style_transfer import parse_hyperparameters_from_checkpoint_path
 
 
-#scratch_user_dir = Path("/scratch") / os.environ.get("USER", "user")
-work_user_dir = Path("/work/upramdya/stimpfli")
-data_base_dir = work_user_dir / "poseforge/data/nmf_rendering"
-data_base_dir_flybody = work_user_dir / "poseforge/data/nmf_rendering_flybody"
+# -----------------------------------------------------------------------------
+# Config — verify these three paths on the cluster before generating.
+# -----------------------------------------------------------------------------
+# trainA simulation renders (the CUT domain-A set). Reusing CUT's own training
+# renders is intentional: the downstream model consumes (styled frame, sim
+# label), and the labels come from each subsegment's processed_simulation_data.h5
+# indexed by frame — never from CUT's crop extraction — so CUT overfitting only
+# makes these frames MORE faithful, not less. Each subsegment here holds the
+# grayscale render plus the shading/depth/normals/segment_id buffers (allpriors)
+# and processed_simulation_data.h5 (912x912 seg + 32x3 keypoints).
+SIMULATIONS_BASEDIR = Path(
+    "/work/upramdya/stimpfli/poseforge/data/nmf_rendering_aymanns2022"
+)
 
-#checkpoints_basedir = Path("/scratch/stimpfli/poseforge/style_transfer_old/checkpoint_backups/")
-checkpoints_basedir  = Path("/work/upramdya/stimpfli/poseforge/style_transfer/20260615_ablation/checkpoints")
-output_basedir = work_user_dir / "poseforge/style_transfer/production/tiled_translated_videos"
+# Where the translated per-variant videos go. Keep this dedicated to this
+# campaign so the 8 variants of every subsegment live side by side (preextract
+# globs subsegment_* under here and expects all 8 videos present).
+STYLED_OUTPUT_BASEDIR = Path(
+    "/work/upramdya/stimpfli/poseforge/style_transfer/20261125_multiprior_conditions"
+    "/tiled_translated_videos"
+)
 
-def infer_data_config_from_checkpoint(checkpoint_path_str: str) -> tuple[str, str, str]:
-    """Infer simulations_basedir, output_basedir, and input_video_filename from checkpoint.
-    
-    Reads train_options.json to determine data type (flybody, standard, etc.).
-    Returns (simulations_basedir, output_basedir, input_video_filename).
+# Top-level trial directories under SIMULATIONS_BASEDIR are the shard unit.
+TRIAL_GLOB = "BO_Gal4_*"
+
+# Input video for the image-only models (also the multiprior "image" buffer, so
+# it is guaranteed present in every eligible subsegment of this campaign).
+IMAGEONLY_INPUT_VIDEO = "processed_nmf_sim_render_grayscale.mp4"
+
+# Base seed for seam randomization; each job gets BASE_SEED + rank so seams
+# differ across variants but stay reproducible per job.
+BASE_SEED = 1000
+
+# -----------------------------------------------------------------------------
+# Paths (relative to this script's directory inside the repo).
+# -----------------------------------------------------------------------------
+this_dir = Path(__file__).resolve().parent
+selection_json_path = this_dir / "selected_style_transfer_models.json"
+template_imageonly_path = this_dir / "template_imageonly.run"
+template_multiprior_path = this_dir / "template_multiprior.run"
+script_output_dir = this_dir / "batch_scripts"
+log_dir = this_dir / "logs"
+variant_stems_out_path = this_dir / "variant_video_stems.json"
+
+RUNNER_TEMPLATE_BY_CONDITION = {
+    "imageonly": template_imageonly_path,
+    "allpriors": template_multiprior_path,
+}
+
+
+def variant_video_stem(rank: int, run: str, epoch: int) -> str:
+    """Rank-prefixed variant stem: translated_rank<NN>_<run>_epoch<epoch>.
+
+    The rank prefix is zero-padded so that an ALPHABETICAL sort of the styled
+    videos (which is exactly how preextract_atomic_batches.py discovers variants)
+    equals best-first rank order. The contrastive loader takes the first N stored
+    variants as "best first", so this makes `atomic_batch_n_variants < 8` pick the
+    top-N checkpoints instead of whatever sorts first by run name.
     """
-    checkpoint_path = Path(checkpoint_path_str)
-    train_opt_path = checkpoint_path.parent.parent / "train_options.json"
-    
-    if not train_opt_path.is_file():
-        raise FileNotFoundError(
-            f"Could not find train_options.json at expected path: {train_opt_path}"
+    return f"translated_rank{int(rank):02d}_{run}_epoch{int(epoch)}"
+
+
+def discover_trial_dirs() -> list[Path]:
+    if not SIMULATIONS_BASEDIR.is_dir():
+        print(
+            f"SIMULATIONS_BASEDIR does not exist: {SIMULATIONS_BASEDIR}\n"
+            "Edit the config at the top of this script (are you on the cluster?)."
         )
-    
-    with open(train_opt_path, "r") as f:
-        dataroot = json.load(f)["values"]["dataroot"]
-    
-    # Determine if flybody and render type
-    is_flybody = "flybody" in dataroot
-    
-    if is_flybody:
-        sim_base = str(data_base_dir_flybody)
-        out_base = str(output_basedir / "flybody")
-        if "grayscale" in dataroot or "gray" in dataroot:
-            video_file = "processed_nmf_sim_render_flybody_grayscale.mp4"
-            out_base = str(output_basedir / "flybody_gray")
-        elif "base" in dataroot:
-            video_file = "processed_nmf_sim_render_flybody_base.mp4"
-            out_base = str(output_basedir / "flybody_base")
-        elif "link" in dataroot:
-            video_file = "processed_nmf_sim_render_per_link_color.mp4"
-            out_base = str(output_basedir / "flybody_link")
-        elif "segment_id" in dataroot or "segmentid" in dataroot:
-            video_file = "processed_nmf_sim_segment_id.mp4"
-            out_base = str(output_basedir / "flybody_segment")
-        elif "depth" in dataroot:
-            video_file = "processed_nmf_sim_depth.mp4"
-            out_base = str(output_basedir / "/flybody_depth")
-        else:
-            video_file = "processed_nmf_sim_render_flybody_grayscale.mp4"
-    else:
-        sim_base = str(data_base_dir)
-        out_base = str(output_basedir / "standard")
-        if "gray" in dataroot or "grayscale" in dataroot:
-            video_file = "processed_nmf_sim_render_grayscale.mp4"
-            out_base = str(output_basedir / "standard_gray")
-        elif "base" in dataroot:
-            video_file = "processed_nmf_sim_render_base.mp4"
-            out_base = str(output_basedir / "standard_base")
-        elif "link" in dataroot:
-            video_file = "processed_nmf_sim_render_per_link_color.mp4"
-            out_base = str(output_basedir / "standard_link")
-        elif "segment_id" in dataroot or "segmentid" in dataroot:
-            video_file = "processed_nmf_sim_segment_id.mp4"
-            out_base = str(output_basedir / "standard_segment")
-        elif "depth" in dataroot:
-            video_file = "processed_nmf_sim_depth.mp4"
-            out_base = str(output_basedir / "standard_depth")
-        elif dataroot.endswith("aymanns2022_pseudocolor_spotlight_dataset"):
-            video_file = "processed_nmf_sim_render_per_link_color.mp4"
-            out_base = str(output_basedir / "spotlight")
-        else:
-            video_file = "processed_nmf_sim_render_base.mp4"
-    
-    return sim_base, out_base, video_file
+        sys.exit(1)
+    trial_dirs = sorted(p for p in SIMULATIONS_BASEDIR.glob(TRIAL_GLOB) if p.is_dir())
+    if not trial_dirs:
+        print(f"No trial directories matching {TRIAL_GLOB!r} under {SIMULATIONS_BASEDIR}")
+        sys.exit(1)
+    return trial_dirs
 
 
-# Paths related to Slurm job configs
-project_dir = Path("~/poseforge").expanduser()
-template_path = project_dir / "scripts_on_cluster/style_transfer_tiled_inference/template.run"
-script_output_dir = project_dir / "scripts_on_cluster/style_transfer_tiled_inference/batch_scripts"
-log_dir = project_dir / "scripts_on_cluster/style_transfer_tiled_inference/logs"
+def make_run_script(
+    template_str: str, model: dict, trial_dir: Path
+) -> None:
+    run = model["run"]
+    epoch = int(model["epoch"])
+    rank = int(model["rank"])
+    checkpoint_path = model["checkpoint_path"]
 
-if list(script_output_dir.glob("*.run")):
-    raise RuntimeError(
-        "Batch scripts already found in the output directory. Empty them manually to "
-        "be explicit about which machine-generated scripts to run."
+    trial_name = trial_dir.name
+    sim_basedir = str(trial_dir)
+    out_basedir = str(STYLED_OUTPUT_BASEDIR / trial_name)
+    output_video_filename = variant_video_stem(rank, run, epoch) + ".mp4"
+
+    job_name = f"tiled_rank{rank:02d}_{run}_epoch{epoch}_{trial_name}"
+    seed = BASE_SEED + rank
+
+    script_str = (
+        template_str
+        .replace("<<<NAME>>>", job_name)
+        .replace("<<<STDOUT_STDERR_FILE>>>", f"{log_dir}/{job_name}")
+        .replace("<<<CHECKPOINT_PATH>>>", str(checkpoint_path))
+        .replace("<<<SIMULATIONS_BASEDIR>>>", sim_basedir)
+        .replace("<<<OUTPUT_BASEDIR>>>", out_basedir)
+        .replace("<<<INPUT_VIDEO_FILENAME>>>", IMAGEONLY_INPUT_VIDEO)
+        .replace("<<<OUTPUT_VIDEO_FILENAME>>>", output_video_filename)
+        .replace("<<<SEED>>>", str(seed))
     )
-script_output_dir.mkdir(exist_ok=True, parents=True)
-log_dir.mkdir(exist_ok=True, parents=True)
-curr_dir = Path(".").absolute()
-if (
-    curr_dir not in template_path.parents
-    or curr_dir not in script_output_dir.parents
-    or curr_dir not in log_dir.parents
-):
-    print(
-        "One or more of project_dir, template_path, and log dir is not under the "
-        "current directory. Double check if they're correct and rerun this script "
-        "from a parent directory above them."
-    )
-    sys.exit(1)
-
-# Read template script
-with open(template_path) as f:
-    template_str = f.read()
-
-
-FLY_IDS = [5]
-
-
-def make_run_script(model_name: str, epoch: int, fly_id: int) -> None:
-    """Generate a batch script for one (model+epoch, fly) pair, auto-detecting data config."""
-    checkpoint_path = checkpoints_basedir / model_name / model_name / f"{epoch}_net_G.pth"
-
-    # Auto-detect data configuration from checkpoint
-    sim_base, out_base, video_file = infer_data_config_from_checkpoint(str(checkpoint_path))
-
-    job_name = f"tiled_inference_{model_name}_epoch{epoch}_fly{fly_id}"
-    simulation_name_glob = f"BO_Gal4_fly{fly_id}_*"
-
-    script_str = template_str \
-        .replace("<<<NAME>>>", job_name) \
-        .replace("<<<STDOUT_STDERR_FILE>>>", f"{log_dir}/{job_name}") \
-        .replace("<<<CHECKPOINT_PATH>>>", str(checkpoint_path)) \
-        .replace("<<<SIMULATIONS_BASEDIR>>>", sim_base) \
-        .replace("<<<OUTPUT_BASEDIR>>>", out_base) \
-        .replace("<<<INPUT_VIDEO_FILENAME>>>", video_file) \
-        .replace("<<<SIMULATION_NAME_GLOB>>>", simulation_name_glob)
 
     script_path = script_output_dir / f"{job_name}.run"
-    with open(script_path, "w") as f:
-        f.write(script_str)
-    print(f"Script written to {script_path}")
+    script_path.write_text(script_str)
+
+
+def main() -> None:
+    # Load the authoritative selection (best-first).
+    with open(selection_json_path) as f:
+        selection = json.load(f)
+    models = selection["models"]
+    print(f"Loaded {len(models)} selected checkpoints from {selection_json_path.name}")
+
+    # Refuse to overwrite a previous generation: be explicit about what runs.
+    if list(script_output_dir.glob("*.run")):
+        raise RuntimeError(
+            f"Batch scripts already present in {script_output_dir}. Empty it "
+            "manually to be explicit about which generated scripts to submit."
+        )
+    script_output_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    # Load templates once.
+    templates = {
+        condition: path.read_text()
+        for condition, path in RUNNER_TEMPLATE_BY_CONDITION.items()
+    }
+
+    trial_dirs = discover_trial_dirs()
+    print(f"Found {len(trial_dirs)} trial shard(s) under {SIMULATIONS_BASEDIR}")
+
+    n_written = 0
+    for model in models:
+        condition = model["condition"]
+        if condition not in templates:
+            raise ValueError(
+                f"Unknown condition {condition!r} for rank {model['rank']}; "
+                f"expected one of {sorted(templates)}."
+            )
+        for trial_dir in trial_dirs:
+            make_run_script(templates[condition], model, trial_dir)
+            n_written += 1
+
+    # Canonical variant-video stem list (rank order) for preextract's `models`.
+    variant_stems = [
+        variant_video_stem(m["rank"], m["run"], m["epoch"])
+        for m in sorted(models, key=lambda m: m["rank"])
+    ]
+    variant_stems_out_path.write_text(json.dumps(variant_stems, indent=2) + "\n")
+
+    print(
+        f"{n_written} scripts written to {script_output_dir} "
+        f"({len(models)} checkpoints x {len(trial_dirs)} trials)."
+    )
+    print(f"Variant stems (rank order) written to {variant_stems_out_path.name}:")
+    for stem in variant_stems:
+        print(f"  {stem}")
+    print(
+        "\nNote: a subsegment must end up with ALL "
+        f"{len(variant_stems)} variant videos for preextract to use it; the "
+        "binding constraint is the allpriors buffer set, so the dataset is the "
+        "set of subsegments that have the full prior buffers."
+    )
 
 
 if __name__ == "__main__":
-    # Define which model checkpoints to process.
-    # Data configuration (simulations_basedir, output_basedir, input_video_filename) is auto-detected from checkpoint.
-    # Format: (checkpoint_path, model_name_for_job)    
-    
-    #jobs = [
-    #    ("20260425_082514_lamG01_bs4_ngf48_flybody_gray", 334),
-    #    ("20260425_082514_lamG01_bs4_ngf48_flybody_gray", 788),
-    #    ("20260425_082346_lamG1_bs4_ngf32_flybody_gray", 609),
-    #    ("20260425_082346_lamG1_bs4_ngf32_flybody_gray", 991),
-    #    ("20260425_082309_lamG02_bs4_ngf16_flybody_gray", 961),
-    #    ("20260425_082309_lamG02_bs4_ngf16_flybody_gray", 831),
-    #    ("20260425_082136_lamG01_bs4_ngf322_flybody_gray", 665),
-    #    ("20260425_082136_lamG01_bs4_ngf322_flybody_gray", 750)
-    #]
-
-    # NMF
-    jobs = [
-        ("20260616_081944_cut_exp1_bs16", 120),
-        ("20260616_082042_cut_exp3_nlD4", 120),
-        ("20260616_082042_cut_exp3_nlD4", 100),
-        ("20260616_082143_cut_exp4_adamSG2", 100),
-        ("20260617_222739_cut_exp6_edge_lam1", 101),
-    ]
-
-    # Make job scripts: one per (checkpoint, fly) pair
-    for checkpoint_path, model_name in jobs:
-        for fly_id in FLY_IDS:
-            make_run_script(checkpoint_path, model_name, fly_id)
-
-    print(f"{len(jobs) * len(FLY_IDS)} scripts written to {script_output_dir}")
+    main()

@@ -1,0 +1,53 @@
+#!/bin/bash -l
+
+#SBATCH --job-name cut_<<<NAME>>>
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 24:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output <<<STDOUT_STDERR_FILE>>>
+
+echo "Hello from $(hostname)"
+
+# Set up environment and package
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+# Multiprior (allpriors) CUT generator: the generator was trained on stacked
+# buffers [image, shading, depth, normals, segmentation]; the runner reads the
+# exact buffer set from the checkpoint's train_options.json and stacks the
+# matching per-subsegment buffer videos. Only subsegments that contain EVERY
+# required buffer video are eligible.
+project_root="/home/$USER/poseforge"
+inference_script_path="scripts_on_cluster/style_transfer_tiled_inference/run_multiprior_tiled_inference_all_simulations.py"
+simulations_basedir="<<<SIMULATIONS_BASEDIR>>>"
+output_basedir="<<<OUTPUT_BASEDIR>>>"
+
+cd $project_root
+echo "Start multiprior tiled inference at $(date)"
+
+# One job == one (checkpoint x trial) shard. The multiprior runner has no
+# --simulation-name-glob, so sharding is done by pointing simulations_basedir at
+# the trial directory. --num-random-simulations is set huge so the seeded subset
+# selection degenerates to "translate every eligible subsegment in this trial".
+python -u $inference_script_path \
+    --checkpoint-path <<<CHECKPOINT_PATH>>> \
+    --simulations-basedir "$simulations_basedir" \
+    --output-basedir "$output_basedir" \
+    --output-video-filename "<<<OUTPUT_VIDEO_FILENAME>>>" \
+    --num-random-simulations 1000000000 \
+    --selection-seed 42 \
+    --weight-type cosine \
+    --randomize-seams \
+    --seed <<<SEED>>> \
+    --patch_batch_size 1024 \
+    --device "cuda" \
+    --no-override \
+    --verbose
+
+echo "Multiprior tiled inference ends at $(date)"

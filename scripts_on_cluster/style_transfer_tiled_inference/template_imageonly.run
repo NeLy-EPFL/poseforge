@@ -1,0 +1,49 @@
+#!/bin/bash -l
+
+#SBATCH --job-name cut_<<<NAME>>>
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 24:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output <<<STDOUT_STDERR_FILE>>>
+
+echo "Hello from $(hostname)"
+
+# Set up environment and package
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+# Image-only CUT generator: a single grayscale render video per subsegment.
+project_root="/home/$USER/poseforge"
+inference_script_path="scripts_on_cluster/style_transfer_tiled_inference/run_tiled_inference_all_simulations.py"
+simulations_basedir="<<<SIMULATIONS_BASEDIR>>>"
+output_basedir="<<<OUTPUT_BASEDIR>>>"
+input_video_filename="<<<INPUT_VIDEO_FILENAME>>>"
+
+cd $project_root
+echo "Start image-only tiled inference at $(date)"
+
+# One job == one (checkpoint x trial) shard. simulations_basedir is the trial
+# directory, so every subsegment under it is processed; the output tree mirrors
+# it under output_basedir. A fixed seed makes the randomized seams reproducible.
+python -u $inference_script_path \
+    --checkpoint-path <<<CHECKPOINT_PATH>>> \
+    --simulations-basedir "$simulations_basedir" \
+    --output-basedir "$output_basedir" \
+    --input-video-filename "$input_video_filename" \
+    --output-video-filename "<<<OUTPUT_VIDEO_FILENAME>>>" \
+    --weight-type cosine \
+    --randomize-seams \
+    --seed <<<SEED>>> \
+    --device "cuda" \
+    --memory-cleanup-interval 10 \
+    --patch_batch_size 1024 \
+    --no-override \
+    --verbose
+
+echo "Image-only tiled inference ends at $(date)"

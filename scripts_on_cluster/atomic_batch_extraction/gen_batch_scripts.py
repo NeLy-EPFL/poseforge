@@ -18,10 +18,12 @@ from pathlib import Path
 # Job-wide parameters (edit these to (re)generate scripts)
 # ============================================================
 # Set ``target_image_size`` to None to keep source resolution (no resize).
-target_image_size: tuple[int, int] | None = (512, 512)
+# 912 full-frame: match the old atomic_batches_912 recipe (nframes 32, mindiff
+# 60), but with all 8 selected CUT variants of the 20261125 campaign.
+target_image_size: tuple[int, int] | None = (912, 912)
 original_image_size: tuple[int, int] = (912, 912)
 atomic_batch_nframes: int = 32
-atomic_batch_nvariants_max: int = 5
+atomic_batch_nvariants_max: int = 8
 minimum_time_diff_frames: int = 60
 # Number of joblib workers inside each Slurm job. The template requests
 # slightly more CPUs than this to leave headroom for ffmpeg / I/O.
@@ -35,12 +37,17 @@ user = os.environ.get("USER", "user")
 # below to mirror the original process_all.run convention.
 work_dir = Path(os.environ.get("WORK", "/work/upramdya")) / user
 
+# Styled per-trial videos produced by the 20261125 tiled-inference generator
+# (scripts_on_cluster/style_transfer_tiled_inference/gen_batch_scripts.py). Each
+# trial subdir here holds the 8 rank-prefixed translated_rankNN_*.mp4 variants.
 all_trials_basedir = (
     work_dir
-    / "poseforge/style_transfer/production/tiled_translated_videos/standard_gray"
-    )
-nmf_sim_rendering_basedir = work_dir / "poseforge/data/nmf_rendering"
-output_basedir = work_dir / "poseforge/style_transfer/atomic_batches_nmf"
+    / "poseforge/style_transfer/20261125_multiprior_conditions/tiled_translated_videos"
+)
+# Renders carry the labels (912x912 seg + 32x3 keypoints) read per subsegment.
+nmf_sim_rendering_basedir = work_dir / "poseforge/data/nmf_rendering_aymanns2022"
+# Fresh output root so this does NOT overwrite the old atomic_batches_912.
+output_basedir = work_dir / "poseforge/style_transfer/atomic_batches_nmf_20261125"
 
 project_dir = Path("~/poseforge").expanduser()
 template_path = project_dir / "scripts_on_cluster/atomic_batch_extraction/template.run"

@@ -1,0 +1,75 @@
+#!/bin/bash -l
+
+# Step 1 of the contrastive replication: FULL 912 frames (no crop), top-4 CUT
+# style variants, low LR 3e-5, on an H100. This is the "do as much as possible"
+# arm — full-frame 912 is ~13x the activations of a 256 crop, so the batch is
+# kept small. The real run is the B200 twin (fullframe912_4variants_b200.run),
+# which fits a much larger batch (more InfoNCE negatives).
+#
+# train_batch_size must be a multiple of (atomic_batch_n_samples x
+# atomic_batch_n_variants) = 32 x 4 = 128 (one atomic batch). 256 = 2 atomic
+# batches/step. If this OOMs, drop to 128; it should fit an 80 GB H100 at fp16.
+
+#SBATCH --job-name contr912_4var_h100
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/contrastive_pretraining_912_training/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+cd $HOME/poseforge
+echo "Training starting at $(date)"
+
+trial_name="$SLURM_JOB_NAME"
+
+# 912 atomic batches built by atomic_batch_extraction/gen_batch_scripts.py
+# (8 variants stored; this run uses the top 4 via atomic_batch_n_variants).
+atomic_base="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+out_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261125/$trial_name"
+
+# Hold out one trial for validation; train on all the others. Trial-level split
+# is reproducible and keeps styled+label frames aligned (unlike CUT's crop split).
+val_trial="BO_Gal4_fly1_trial002"
+train_dirs=()
+for d in "$atomic_base"/*/; do
+    d="${d%/}"
+    if [ "$(basename "$d")" != "$val_trial" ]; then
+        train_dirs+=("$d")
+    fi
+done
+echo "Train trials: ${#train_dirs[@]}; val trial: $val_trial"
+
+python -u src/poseforge/pose/contrast/scripts/run_contrastive_pretraining.py \
+    --n-epochs 10 \
+    --seed 42 \
+    --model-architecture-config.projection-head-hidden-dim 512 \
+    --model-architecture-config.projection-head-output-dim 256 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --loss-config.info-nce-temperature 0.1 \
+    --training-data-config.train-data-dirs "${train_dirs[@]}" \
+    --training-data-config.val-data-dirs "$atomic_base/$val_trial" \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 4 \
+    --training-data-config.train-batch-size 256 \
+    --training-data-config.val-batch-size 256 \
+    --training-data-config.image-size 912 912 \
+    --training-data-config.n-workers 4 \
+    --optimizer-config.adam-lr 3e-5 \
+    --optimizer-config.adam-weight-decay 1e-4 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 500 \
+    --training-artifacts-config.validation-interval 200 \
+    --training-artifacts-config.n-batches-per-validation 100
+
+echo "Training ends at $(date)"
