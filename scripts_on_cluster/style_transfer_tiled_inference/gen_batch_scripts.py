@@ -8,11 +8,12 @@ What changed vs. the old version (flagged in the scoring-session handoff):
   - Each model is dispatched to the correct runner by its `condition`:
         imageonly -> run_tiled_inference_all_simulations.py      (single gray video)
         allpriors -> run_multiprior_tiled_inference_all_simulations.py (stacked buffers)
-  - ONE job per checkpoint (8 jobs), each translating every subsegment under
-    SIMULATIONS_BASEDIR. Both runners handle the full tree directly (the plain
-    runner globs every subsegment; the multiprior runner takes
-    num_random_simulations=all), and --no-override makes a job resumable, so a
-    timeout just needs a resubmit rather than a fine-grained per-trial split.
+  - ONE job per checkpoint (8 jobs), each translating every subsegment of the
+    trials matching TRIAL_GLOB under SIMULATIONS_BASEDIR. Both runners take that
+    glob as --simulation-name-glob (filtering on the top-level trial dir name),
+    so the sweep is restricted to a representative subset of trials instead of
+    the whole tree. --no-override makes a job resumable, so a timeout just needs
+    a resubmit rather than a fine-grained per-trial split.
 
 It also writes `variant_video_stems.json`: the 8 `translated_<run>_epoch<epoch>`
 video stems in rank order. Feed that list as the `models` argument of
@@ -50,8 +51,15 @@ STYLED_OUTPUT_BASEDIR = Path(
     "/tiled_translated_videos"
 )
 
-# Top-level trial directories under SIMULATIONS_BASEDIR are the shard unit.
-TRIAL_GLOB = "BO_Gal4_*"
+# Trial subset. This fnmatch glob matches the top-level trial directory name
+# (e.g. "BO_Gal4_fly1_trial001") and is passed straight to BOTH runners as
+# --simulation-name-glob, so each one-job-per-checkpoint run only translates
+# subsegments of the matching trials. It also drives the discovery count below.
+# "BO_Gal4_fly[1-4]_*" restricts the sweep to flies 1-4 (the trials the old
+# cropped256 contrastive run used) — a style-invariance pretrain needs pose
+# diversity, which saturates well before "every experiment", so this is the main
+# lever for cutting inference + storage. Widen to "BO_Gal4_*" for the full tree.
+TRIAL_GLOB = "BO_Gal4_fly[1-4]_*"
 
 # Input video for the image-only models (also the multiprior "image" buffer, so
 # it is guaranteed present in every eligible subsegment of this campaign).
@@ -127,6 +135,7 @@ def make_run_script(template_str: str, model: dict) -> None:
         .replace("<<<OUTPUT_BASEDIR>>>", out_basedir)
         .replace("<<<INPUT_VIDEO_FILENAME>>>", IMAGEONLY_INPUT_VIDEO)
         .replace("<<<OUTPUT_VIDEO_FILENAME>>>", output_video_filename)
+        .replace("<<<SIMULATION_NAME_GLOB>>>", TRIAL_GLOB)
         .replace("<<<SEED>>>", str(seed))
     )
 

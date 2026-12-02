@@ -4,7 +4,7 @@
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
-#SBATCH --mem 92GB
+#SBATCH --mem 192GB
 #SBATCH --time 12:00:00
 #SBATCH --partition=h100
 #SBATCH --qos=normal
@@ -37,6 +37,7 @@ python -u $inference_script_path \
     --output-basedir "$output_basedir" \
     --input-video-filename "$input_video_filename" \
     --output-video-filename "<<<OUTPUT_VIDEO_FILENAME>>>" \
+    --simulation-name-glob "<<<SIMULATION_NAME_GLOB>>>" \
     --weight-type cosine \
     --randomize-seams \
     --seed <<<SEED>>> \

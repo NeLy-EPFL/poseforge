@@ -29,6 +29,7 @@ order in ``cut.data.multiprior_unaligned_dataset`` (image slot first, then the
 priors in a fixed canonical order). Keep the two in sync if either changes.
 """
 
+import fnmatch
 import json
 import logging
 import random
@@ -188,6 +189,7 @@ def run_multiprior_tiled_inference_all_simulations(
     simulations_basedir: str,
     output_basedir: str,
     num_random_simulations: int | None = 3,
+    simulation_name_glob: str | None = None,
     selection_seed: int = 42,
     output_video_filename: str | None = None,
     patch_batch_size: int = 1024,
@@ -216,6 +218,12 @@ def run_multiprior_tiled_inference_all_simulations(
             coexist in the same output directory.
         num_random_simulations (int | None): Number of subsegments to sample
             (seeded). None processes every eligible subsegment. Default 3.
+        simulation_name_glob (str | None): If set, only process subsegments whose
+            top-level trial directory name (the first path component under
+            ``simulations_basedir``, e.g. ``BO_Gal4_fly1_trial001``) matches this
+            fnmatch glob, e.g. ``"BO_Gal4_fly[1-4]_*"`` to restrict the sweep to
+            flies 1-4. None keeps every trial. Applied before the random
+            selection, so ``num_random_simulations`` samples within the subset.
         selection_seed (int): Seed for the subsegment sampling. The SAME value
             must be used for every checkpoint in the sweep so the scored
             recordings are identical across checkpoints. Default 42.
@@ -267,6 +275,18 @@ def run_multiprior_tiled_inference_all_simulations(
         f"Eligible subsegments (with all {len(ordered_buffer_videos)} buffer "
         f"videos) under {simulations_basedir}: {len(eligible)}"
     )
+    if simulation_name_glob:
+        eligible = [
+            p
+            for p in eligible
+            if fnmatch.fnmatch(
+                p.relative_to(simulations_basedir).parts[0], simulation_name_glob
+            )
+        ]
+        print(
+            f"Filtered by trial glob {simulation_name_glob!r}: "
+            f"{len(eligible)} subsegments remain"
+        )
     if len(eligible) == 0:
         print(
             "No eligible subsegments found. Check simulations_basedir and that "
