@@ -6,6 +6,7 @@ from pathlib import Path
 
 import poseforge.pose.bodyseg.config as config
 from poseforge.pose.common import ResNetFeatureExtractor, DecoderBlock
+from poseforge.util.ml import normalize_frames_to_unit_float
 
 
 class BodySegmentationModel(nn.Module):
@@ -200,6 +201,7 @@ class BodySegmentationModel(nn.Module):
                 |                         ↑
                 └──(bottleneck/identity)──┘
         """
+        x = normalize_frames_to_unit_float(x)
         # Pad the input only on the bottom/right so the target mask stays aligned.
         x, orig_size, padded_size = self.pad_inputs(x, multiple=32)
         orig_height, orig_width = orig_size

@@ -10,6 +10,7 @@ from poseforge.pose.common import (
     DecoderBlock,
     BottleneckSelfAttention,
 )
+from poseforge.util.ml import normalize_frames_to_unit_float
 
 
 class Pose2p5DModel(nn.Module):
@@ -702,6 +703,7 @@ class Pose2p5DModel(nn.Module):
                 |                         ↑
                 └──(bottleneck/identity)──┘
         """
+        x = normalize_frames_to_unit_float(x)
         # Pad the input to a size divisible by 32. Because the padding is only
         # on the bottom and right, keypoint coordinates remain valid as-is.
         x, orig_size, padded_size = self.pad_inputs(x, multiple=32)

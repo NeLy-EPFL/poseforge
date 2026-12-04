@@ -49,6 +49,7 @@ from poseforge.pose.data.synthetic import (
     init_atomic_dataset_and_dataloader,
     concat_atomic_batches,
     collapse_batch,
+    normalize_frames_to_unit_float,
 )
 from poseforge.pose.contrast.model import compute_alignment_metrics
 from poseforge.pose.contrast.pipeline import _render_variant_similarity_heatmap
@@ -356,6 +357,10 @@ def _evaluate_feature_extractor(
             concatenated_batch = concat_atomic_batches(atomic_batches)
             n_variants, n_samples, _, _, _ = concatenated_batch.shape
             collapsed_batch = collapse_batch(concatenated_batch)
+            # The DataLoader delivers uint8 frames; this bare feature extractor
+            # bypasses the model forward (where normalization otherwise happens),
+            # so convert to float [0, 1] explicitly here.
+            collapsed_batch = normalize_frames_to_unit_float(collapsed_batch)
 
             with torch.amp.autocast(device_type, enabled=use_float16):
                 h = feature_extractor(collapsed_batch)

@@ -239,8 +239,12 @@ def _frames_tensor_to_uint8_rgb(frames: np.ndarray) -> np.ndarray:
     else:
         raise ValueError(f"Expected 1 or 3 channels, got {n_channels}")
 
-    rgb = np.clip(rgb, 0.0, 1.0)
-    rgb = (rgb * 255.0).astype(np.uint8)
+    # The dataset now delivers 8-bit frames; earlier it delivered float [0, 1].
+    # Accept either: pass bytes through, scale normalized floats up to [0, 255].
+    if rgb.dtype == np.uint8:
+        rgb = np.ascontiguousarray(rgb)
+    else:
+        rgb = (np.clip(rgb, 0.0, 1.0) * 255.0).astype(np.uint8)
     return np.transpose(rgb, (1, 2, 0))
 
 

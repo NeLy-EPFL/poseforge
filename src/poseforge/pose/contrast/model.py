@@ -7,6 +7,7 @@ from pathlib import Path
 
 import poseforge.pose.contrast.config as config
 from poseforge.pose.common import ResNetFeatureExtractor
+from poseforge.util.ml import normalize_frames_to_unit_float
 
 
 class ContrastivePretrainingModel(nn.Module):
@@ -25,6 +26,7 @@ class ContrastivePretrainingModel(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = normalize_frames_to_unit_float(x)
         h_features = self.feature_extractor(x)
         h_features_pooled = F.adaptive_avg_pool2d(h_features, (1, 1)).flatten(
             start_dim=1

@@ -8,6 +8,7 @@ from .atomic_batch import (
     aligned_random_crop,
     aligned_center_crop,
     atomic_batches_to_simple_batch,
+    normalize_frames_to_unit_float,
 )
 
 
@@ -21,4 +22,5 @@ __all__ = [
     "aligned_random_crop",
     "aligned_center_crop",
     "atomic_batches_to_simple_batch",
+    "normalize_frames_to_unit_float",
 ]

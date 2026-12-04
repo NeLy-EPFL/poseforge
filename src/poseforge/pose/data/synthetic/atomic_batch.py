@@ -11,6 +11,11 @@ _default_ffmpeg_params_for_video_writing[level_idx + 1] = "5.0"  # allow higher 
 
 from poseforge.util.sys import get_hardware_availability
 
+# Re-exported so callers can import the frame normalization next to the data
+# loader it belongs with. It is defined in the torch-only util module so that
+# importing a model never drags in the data-loading dependencies.
+from poseforge.util.ml import normalize_frames_to_unit_float
+
 # Emit the BODY SEGMENTATION RESIZE WARNING only once per process to avoid
 # flooding the logs when many atomic batches need on-the-fly mask resizing.
 _BODY_SEGMENTATION_RESIZE_WARNING_EMITTED = False
@@ -302,8 +307,15 @@ with the same target size from the start.
                 )
                 _EXTRA_VARIANTS_WARNING_EMITTED = True
 
+        # Keep the frames as 8-bit here. The float [0, 1] conversion the model
+        # needs is done once, on the GPU, by normalize_frames_to_unit_float
+        # (called inside atomic_batches_to_simple_batch and at the top of every
+        # model's forward). Holding uint8 instead of float32 in the DataLoader
+        # workers' prefetch queues and the host-to-device transfer is a 4x
+        # memory saving — the difference between full-frame 912x912 fitting in
+        # the job's CPU-memory limit and being OOM-killed.
         atomic_batch = np.zeros(
-            (n_variants, n_frames, n_channels, n_rows, n_cols), dtype=np.float32
+            (n_variants, n_frames, n_channels, n_rows, n_cols), dtype=np.uint8
         )
         for frame_idx, frame in enumerate(frames):
             for variant_idx in range(n_variants):
@@ -316,11 +328,9 @@ with the same target size from the start.
                 # Move the channel dimension to the front
                 selection = selection.transpose(2, 0, 1)
                 selection = np.ascontiguousarray(selection)
-                # Convert to float32 and normalize to [0, 1]
-                selection = selection / 255.0
                 atomic_batch[variant_idx, frame_idx, :, :, :] = selection
 
-        return torch.from_numpy(atomic_batch).to(torch.float32)
+        return torch.from_numpy(atomic_batch)
 
     @staticmethod
     def save_atomic_batch_sim_data(
@@ -727,6 +737,13 @@ def atomic_batches_to_simple_batch(
     frames_collapsed, sim_data_collapsed = collapse_batch(
         frames_concat, sim_data_concat
     )
+
+    # Convert the 8-bit frames delivered by the DataLoader to float [0, 1]
+    # here (on-device when a device was given) so that any frame augmentation
+    # a caller applies before its forward pass sees float values rather than
+    # raw bytes. Models normalize again at the top of forward; the operation
+    # is idempotent, so the already-normalized float passes straight through.
+    frames_collapsed = normalize_frames_to_unit_float(frames_collapsed)
 
     if atomic_batches_sim_data is None:
         return frames_collapsed
