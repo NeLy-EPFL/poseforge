@@ -9,6 +9,13 @@
 # atomic_batch_n_variants) = 32 x 4 = 128. 640 = 5 atomic batches/step. The E2
 # full-frame CUT benchmark used ~124 GB here, so there is headroom to push this
 # higher (768, 896, ...) for more negatives if it does not OOM.
+#
+# Note: at full-frame 912 the collapsed batch (train_batch_size x n_variants)
+# previously crashed above ~161 images with "RuntimeError: integer out of
+# range" from PyTorch's 32-bit-indexed CUDA max_pool2d kernel. That ceiling is
+# now removed by apply_max_pool_in_chunks in poseforge.pose.common, so the only
+# remaining limit on batch size is GPU memory. See smoke_test_chunked_maxpool.py
+# in this directory to verify a large batch runs on a given node.
 
 #SBATCH --job-name contr912_4var_b200
 #SBATCH --nodes 1

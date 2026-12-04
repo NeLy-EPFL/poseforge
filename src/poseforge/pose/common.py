@@ -20,6 +20,69 @@ _BACKBONES: dict[str, tuple] = {
 }
 
 
+# PyTorch's CUDA max_pool2d kernel indexes tensor elements with a signed 32-bit
+# integer, so it raises "RuntimeError: integer out of range" as soon as its
+# input holds more than 2**31 - 1 (about 2.15 billion) elements. Full-frame
+# 912x912 contrastive batches cross this limit easily: after the stride-2
+# conv1, a single image is 64 x 456 x 456 == 13.3 million elements, so any
+# batch larger than about 161 images overflows (a 768-image batch is 10.2
+# billion elements). Convolution, batch-normalization and activation kernels
+# already use 64-bit indexing and handle these large tensors without trouble;
+# max-pooling is the one operation in the ResNet stem that does not. See
+# apply_max_pool_in_chunks below for how this is worked around.
+_INT32_ELEMENT_INDEX_LIMIT = 2_147_483_647
+
+
+def apply_max_pool_in_chunks(
+    max_pool: nn.Module, x: torch.Tensor, safety_factor: int = 2
+) -> torch.Tensor:
+    """Apply a 2D max-pooling module in batch-dimension chunks so the input to
+    each pooling call stays below the 32-bit element-index limit of PyTorch's
+    CUDA max_pool2d kernel (see the _INT32_ELEMENT_INDEX_LIMIT comment above).
+
+    Max-pooling is a purely local operation: each output element depends only
+    on a small spatial window within a single image, and images do not
+    interact. Pooling sub-batches independently and concatenating the results
+    along the batch dimension is therefore bit-for-bit identical to pooling the
+    whole batch in one call, with no approximation. The same holds for the
+    backward pass, whose max_pool2d gradient kernel has the same 32-bit limit:
+    because autograd records one pooling operation per chunk, the backward pass
+    also runs per chunk and never exceeds the limit. The chunk size is derived
+    from the actual per-image element count, so this stays correct at any image
+    resolution and any batch size, and falls back to a single pooling call
+    whenever the whole batch already fits under the limit.
+
+    Args:
+        max_pool (nn.Module): The 2D max-pooling module to apply, for example a
+            torchvision ResNet's ``self.resnet.maxpool``.
+        x (torch.Tensor): Input tensor of shape
+            (batch_size, channels, height, width).
+        safety_factor (int): How far below the hard 32-bit limit to stay. A
+            value of 2 keeps each chunk under half the limit, which leaves
+            generous headroom while still using large chunks. Must be >= 1.
+
+    Returns:
+        torch.Tensor: The pooled tensor, numerically identical to
+            ``max_pool(x)`` but computed in chunks small enough to avoid the
+            element-index overflow.
+    """
+    if safety_factor < 1:
+        raise ValueError(f"safety_factor must be >= 1, got {safety_factor}")
+
+    elements_per_image = x[0].numel()
+    images_per_chunk = max(
+        1, _INT32_ELEMENT_INDEX_LIMIT // (safety_factor * elements_per_image)
+    )
+
+    # Fast path: the whole batch already fits comfortably under the limit, so
+    # pool it in a single call and skip the splitting and concatenation cost.
+    if images_per_chunk >= x.shape[0]:
+        return max_pool(x)
+
+    pooled_chunks = [max_pool(chunk) for chunk in x.split(images_per_chunk, dim=0)]
+    return torch.cat(pooled_chunks, dim=0)
+
+
 class ResNetFeatureExtractor(nn.Module):
     """Feature extractor using a ResNet (18 or 34) backbone."""
 
@@ -168,7 +231,12 @@ class ResNetFeatureExtractor(nn.Module):
         conv1_out = self.resnet.conv1(x_norm)  # (batch_size, 64, 128, 128)
         bn1_out = self.resnet.bn1(conv1_out)  # same shape
         x0 = self.resnet.relu(bn1_out)  # same shape
-        x0_maxpool_out = self.resnet.maxpool(x0)  # (batch_size, 64, 64, 64)
+        # Pool in batch-dimension chunks to avoid the 32-bit element-index
+        # overflow in PyTorch's CUDA max_pool2d kernel on large full-frame
+        # batches. Identical to self.resnet.maxpool(x0) for batches that fit.
+        x0_maxpool_out = apply_max_pool_in_chunks(
+            self.resnet.maxpool, x0
+        )  # (batch_size, 64, 64, 64)
         x1 = self.resnet.layer1(x0_maxpool_out)  # (batch_size, 64, 64, 64)
         x2 = self.resnet.layer2(x1)  # (batch_size, 128, 32, 32)
         x3 = self.resnet.layer3(x2)  # (batch_size, 256, 16, 16)
