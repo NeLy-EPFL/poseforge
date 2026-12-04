@@ -1,49 +1,58 @@
 #!/bin/bash -l
 
-#SBATCH --job-name joint-segpose
+# Direct (no-contrastive) joint seg+pose training on the 20261125 styled
+# atomic batches, with the cross-style consistency term enabled.
+#
+# This sidesteps the standalone InfoNCE contrastive pretraining stage: the
+# shared ResNet18 backbone is ImageNet-initialized, and style invariance is
+# learned DURING supervised training by a cross-style consistency loss that
+# ties the two style variants' head outputs (xy heatmaps, depth logits,
+# segmentation logits) together. The variants of each frame share the same
+# crop, so the consistency term is a direct per-element comparison.
+#
+# Data: atomic_batches_912 from the 20261125 multiprior campaign (flies 1-4).
+# Make sure the orphan-mp4 cleanup has been run on that pool first, or the
+# AtomicBatchDataset will refuse to start on a .mp4/.h5 mismatch.
+
+#SBATCH --job-name joint_direct_consistency_912
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
-#SBATCH --mem 92GB
+#SBATCH --mem 120GB
 #SBATCH --time 72:00:00
 #SBATCH --partition=h100
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
-#SBATCH --output /home/%u/poseforge/scripts_on_cluster/joint_segpose_training/output_20260615_tiled_joint.log
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/joint_segpose_training/output_%x.log
 
 echo "Hello from $(hostname)"
 
+# h100 spack env (the ~/spack tree the other h100 jobs use). If you ever move
+# this to b200, switch to `. ~/spack-lyra-b200/share/spack/setup-env.sh`.
 . ~/spack/share/spack/setup-env.sh
 spack load ffmpeg
-conda activate poseforge
+# Match the environment used for the 20261125 atomic-batch extraction / the
+# contrastive run (it carries pvio and the flygymv2 deps).
+conda activate poseforge-flygymv2
 cd $HOME/poseforge
 
-atomic_batch_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining/atomic_batches_912"
-out_dir="/scratch/stimpfli/poseforge/pose_estimation/joint_segpose/output_20260615_tiled_joint"
-
-# Per-head activation noise (shared backbone -> noise std on the encoded
-# feature maps is applied INSIDE each task model from its own activations,
-# so we keep the same values used in the single-task jobs)
-pose_activation_noise_std=0.0
-bodyseg_activation_noise_std=0.0
-heatmap_sigma=8.0
-
-feature_extractor_basedir="/scratch/stimpfli/poseforge/style_transfer_old/style_transfer/contrastive_pretraining/trial_20260504_tiled2variants"
-contrastive_pretraining_epoch="epoch007"
-contrastive_pretraining_local_step="step000500"
+# Styled atomic batches (8 variants per frame; we consume the first 2 here).
+atomic_batch_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+out_dir="/scratch/stimpfli/poseforge/pose_estimation/joint_segpose/trial_20261204_direct_consistency_$SLURM_JOB_NAME"
 
 training_cli_path="src/poseforge/pose/joint_segpose/scripts/run_joint_training.py"
 
 echo "Training starting at $(date)"
 
 python -u $training_cli_path \
-    --n-epochs 50 \
+    --n-epochs 30 \
     --seed 42 \
-    --model-architecture-config.pose.activation-noise-std $pose_activation_noise_std \
+    --model-architecture-config.pose.n-keypoints 32 \
+    --model-architecture-config.pose.activation-noise-std 0.0 \
     --model-architecture-config.bodyseg.n-classes 13 \
-    --model-architecture-config.bodyseg.activation-noise-std $bodyseg_activation_noise_std \
-    --model-architecture-config.bodyseg.final-upsampler-n-hidden-channels 32 \
+    --model-architecture-config.bodyseg.activation-noise-std 0.5 \
     --model-architecture-config.bodyseg.confidence-method entropy \
+    --model-architecture-config.bodyseg.final-upsampler-n-hidden-channels 32 \
     --selected-original-class-indices \
         40 41 \
         48 49 \
@@ -51,15 +60,14 @@ python -u $training_cli_path \
         64 65 \
         72 73 \
         80 81 \
-    --model-weights-config.feature-extractor-weights \
-        "${feature_extractor_basedir}/checkpoints/checkpoint_${contrastive_pretraining_epoch}_${contrastive_pretraining_local_step}.feature_extractor.pth" \
-    --loss-config.pose.heatmap-sigma $heatmap_sigma \
-    --loss-config.bodyseg.weight-dice 1.0 \
-    --loss-config.bodyseg.weight-ce 1.0 \
+    --model-weights-config.feature-extractor-weights IMAGENET1K_V1 \
     --loss-config.weight-pose 1.0 \
     --loss-config.weight-bodyseg 1.0 \
+    --loss-config.weight-consistency 0.1 \
+    --loss-config.consistency-warmup-steps 2000 \
+    --loss-config.bodyseg.weight-dice 1.0 \
+    --loss-config.bodyseg.weight-ce 1.0 \
     --training-data-config.train-data-dirs \
-        "$atomic_batch_base_dir/BO_Gal4_fly1_trial001" \
         "$atomic_batch_base_dir/BO_Gal4_fly1_trial002" \
         "$atomic_batch_base_dir/BO_Gal4_fly1_trial003" \
         "$atomic_batch_base_dir/BO_Gal4_fly1_trial004" \
@@ -80,10 +88,10 @@ python -u $training_cli_path \
         "$atomic_batch_base_dir/BO_Gal4_fly4_trial004" \
         "$atomic_batch_base_dir/BO_Gal4_fly4_trial005" \
     --training-data-config.val-data-dirs \
-        "$atomic_batch_base_dir/BO_Gal4_fly5_trial001" \
+        "$atomic_batch_base_dir/BO_Gal4_fly1_trial001" \
     --training-data-config.input-image-size 912 912 \
     --training-data-config.atomic-batch-n-samples 32 \
-    --training-data-config.atomic-batch-n-variants 1 \
+    --training-data-config.atomic-batch-n-variants 2 \
     --training-data-config.train-batch-size 32 \
     --training-data-config.val-batch-size 32 \
     --training-data-config.num-workers 8 \
@@ -93,6 +101,7 @@ python -u $training_cli_path \
     --optimizer-config.learning-rate-depth-head 3e-4 \
     --optimizer-config.learning-rate-segmentation-head 3e-4 \
     --optimizer-config.weight-decay 1e-5 \
+    --optimizer-config.freeze-encoder-n-epochs 1 \
     --training-artifacts-config.output-basedir "$out_dir" \
     --training-artifacts-config.logging-interval 10 \
     --training-artifacts-config.checkpoint-interval 1000 \

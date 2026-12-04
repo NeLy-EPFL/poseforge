@@ -18,6 +18,7 @@ from poseforge.pose.data.synthetic import (
     atomic_batches_to_simple_batch,
     init_atomic_dataset_and_dataloader,
 )
+from poseforge.pose.consistency import cross_style_consistency_loss
 from poseforge.pose.joint_segpose.model import JointSegPoseModel
 from poseforge.pose.keypoints3d.model import Pose2p5DLoss
 from poseforge.util.ml import count_module_parameters, count_optimizer_parameters
@@ -47,6 +48,8 @@ class JointSegPosePipeline:
         bodyseg_loss: CombinedDiceCELoss | None = None,
         weight_pose: float = 1.0,
         weight_bodyseg: float = 1.0,
+        weight_consistency: float = 0.0,
+        consistency_warmup_steps: int = 0,
         device: torch.device | str = "cuda",
         use_float16: bool = True,
         target_label_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
@@ -56,6 +59,11 @@ class JointSegPosePipeline:
         self.bodyseg_loss = bodyseg_loss.to(device) if bodyseg_loss is not None else None
         self.weight_pose = weight_pose
         self.weight_bodyseg = weight_bodyseg
+        # Cross-style consistency: tie the variants' head outputs together so the
+        # shared backbone learns style invariance directly (replacing the
+        # standalone contrastive pretraining stage). 0.0 disables it.
+        self.weight_consistency = weight_consistency
+        self.consistency_warmup_steps = consistency_warmup_steps
         self.device = device
         if torch.cuda.is_available() and "cuda" in str(self.device):
             self.device_type = "cuda"
@@ -155,6 +163,31 @@ class JointSegPosePipeline:
                         + self.weight_bodyseg * bodyseg_loss_dict["total_loss"]
                     )
 
+                    # Cross-style consistency between the variants' head outputs.
+                    # Skipped entirely when disabled or when there is only one
+                    # variant (nothing to tie together).
+                    global_step_idx = epoch_idx * n_batches_per_epoch + step_idx
+                    consistency_weight = self._current_consistency_weight(
+                        global_step_idx
+                    )
+                    if (
+                        consistency_weight > 0.0
+                        and data_config.atomic_batch_n_variants >= 2
+                    ):
+                        consistency_loss_dict = cross_style_consistency_loss(
+                            n_variants=data_config.atomic_batch_n_variants,
+                            xy_heatmaps=pred["pose"]["xy_heatmaps"],
+                            depth_logits=pred["pose"]["depth_logits"],
+                            segmentation_logits=pred["bodyseg"]["logits"],
+                        )
+                        total_loss = (
+                            total_loss
+                            + consistency_weight
+                            * consistency_loss_dict["consistency/total_loss"]
+                        )
+                    else:
+                        consistency_loss_dict = {}
+
                     if epoch_idx == 0 and step_idx == 0:
                         check_mixed_precision_status(
                             self.use_float16,
@@ -180,6 +213,9 @@ class JointSegPosePipeline:
                     running_loss_dict[f"pose/{key}"] += value.item()
                 for key, value in bodyseg_loss_dict.items():
                     running_loss_dict[f"bodyseg/{key}"] += value.item()
+                for key, value in consistency_loss_dict.items():
+                    running_loss_dict[key] += value.item()
+                running_loss_dict["consistency/effective_weight"] += consistency_weight
 
                 if step_idx % artifacts_config.logging_interval == 0 and step_idx > 0:
                     avg_loss_dict = {
@@ -219,6 +255,7 @@ class JointSegPosePipeline:
                     val_loss_dict = self.validate(
                         val_loader,
                         max_batches=artifacts_config.n_batches_per_validation,
+                        n_variants=data_config.atomic_batch_n_variants,
                     )
                     self._update_logs_validation(
                         writer,
@@ -254,7 +291,10 @@ class JointSegPosePipeline:
         writer.close()
 
     def validate(
-        self, validation_data_loader: DataLoader, max_batches: int | None = None
+        self,
+        validation_data_loader: DataLoader,
+        max_batches: int | None = None,
+        n_variants: int = 1,
     ) -> dict[str, float]:
         if max_batches is None:
             max_batches = len(validation_data_loader)
@@ -301,16 +341,46 @@ class JointSegPosePipeline:
                         + self.weight_bodyseg * bodyseg_loss_dict["total_loss"]
                     )
 
+                    # Monitor consistency at full weight (no ramp — validation is
+                    # a fixed-objective snapshot) so val/total_loss reflects the
+                    # complete training objective.
+                    if self.weight_consistency > 0.0 and n_variants >= 2:
+                        consistency_loss_dict = cross_style_consistency_loss(
+                            n_variants=n_variants,
+                            xy_heatmaps=pred["pose"]["xy_heatmaps"],
+                            depth_logits=pred["pose"]["depth_logits"],
+                            segmentation_logits=pred["bodyseg"]["logits"],
+                        )
+                        total_loss = (
+                            total_loss
+                            + self.weight_consistency
+                            * consistency_loss_dict["consistency/total_loss"]
+                        )
+                    else:
+                        consistency_loss_dict = {}
+
                 total_loss_dict["total_loss"] += total_loss.item()
                 for key, value in pose_loss_dict.items():
                     total_loss_dict[f"pose/{key}"] += value.item()
                 for key, value in bodyseg_loss_dict.items():
                     total_loss_dict[f"bodyseg/{key}"] += value.item()
+                for key, value in consistency_loss_dict.items():
+                    total_loss_dict[key] += value.item()
 
         clear_memory_cache()
         self.model.train()
         n_steps_iterated = step_idx + 1
         return {k: v / n_steps_iterated for k, v in total_loss_dict.items()}
+
+    def _current_consistency_weight(self, global_step_idx: int) -> float:
+        """Consistency weight at a given global step, with the linear warm-up
+        ramp applied. Returns 0.0 when consistency is disabled."""
+        if self.weight_consistency <= 0.0:
+            return 0.0
+        if self.consistency_warmup_steps <= 0:
+            return self.weight_consistency
+        ramp = min(1.0, global_step_idx / self.consistency_warmup_steps)
+        return self.weight_consistency * ramp
 
     def _create_optimizer(
         self, optimizer_config: config.JointOptimizerConfig

@@ -38,8 +38,12 @@ class JointModelArchitectureConfig(SerializableDataClass):
 
 @dataclass(frozen=True)
 class JointModelWeightsConfig(SerializableDataClass):
-    # Shared (contrastively) pretrained feature extractor weights, applied
-    # to the single ResNet18 backbone shared between the two heads.
+    # Shared backbone initialization, applied to the single ResNet18 backbone
+    # shared between the two heads. "IMAGENET1K_V1" for off-the-shelf ImageNet
+    # weights (the default when nothing is set, since create_architecture builds
+    # an ImageNet-initialized backbone), a path to a contrastively-pretrained
+    # feature-extractor .pth, or None to keep the architecture default. Note the
+    # direct-training (no-contrastive) recipe simply leaves this at ImageNet.
     feature_extractor_weights: str | None = None
     # Optional full joint-model weights; takes precedence over
     # feature_extractor_weights when provided.
@@ -57,6 +61,16 @@ class JointLossConfig(SerializableDataClass):
     # Outer weights combining the two task losses
     weight_pose: float = 1.0
     weight_bodyseg: float = 1.0
+    # Weight of the cross-style consistency term (generalized Jensen-Shannon
+    # divergence between the variants' head outputs). 0.0 (default) disables it
+    # entirely, which recovers the plain joint objective. Keep it small (the
+    # supervised terms must dominate); a few tenths is a sensible starting range.
+    weight_consistency: float = 0.0
+    # Linear ramp length, in optimizer steps, over which the consistency weight
+    # grows from 0 to `weight_consistency`. Lets the heads warm up on the
+    # supervised task before invariance is enforced. 0 (default) = full weight
+    # immediately.
+    consistency_warmup_steps: int = 0
 
     @classmethod
     def load(cls, path: Path | str) -> "JointLossConfig":
@@ -69,6 +83,8 @@ class JointLossConfig(SerializableDataClass):
             bodyseg=bodyseg_config.LossConfig(**data["bodyseg"]),
             weight_pose=data.get("weight_pose", 1.0),
             weight_bodyseg=data.get("weight_bodyseg", 1.0),
+            weight_consistency=data.get("weight_consistency", 0.0),
+            consistency_warmup_steps=data.get("consistency_warmup_steps", 0),
         )
 
 

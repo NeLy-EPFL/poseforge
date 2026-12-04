@@ -92,6 +92,8 @@ def train_joint_segpose_model(
         bodyseg_loss=bodyseg_loss,
         weight_pose=loss_config.weight_pose,
         weight_bodyseg=loss_config.weight_bodyseg,
+        weight_consistency=loss_config.weight_consistency,
+        consistency_warmup_steps=loss_config.consistency_warmup_steps,
         device="cuda",
         use_float16=True,
         target_label_mapper=target_label_mapper,
@@ -116,6 +118,9 @@ if __name__ == "__main__":
         prog=f"python {Path(__file__).name}",
         description=(
             "Jointly train a 2.5D keypoint head and a body-part segmentation head on "
-            "top of a shared (contrastively pretrained) ResNet18 backbone."
+            "top of a shared ResNet18 backbone (ImageNet-initialized by default). With "
+            "loss-config.weight-consistency > 0, a cross-style consistency term ties the "
+            "style variants' head outputs together, learning style invariance directly "
+            "and sidestepping the standalone contrastive pretraining stage."
         ),
     )
