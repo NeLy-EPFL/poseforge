@@ -6,7 +6,8 @@ from torchsummary import summary
 from pathlib import Path
 from collections import defaultdict
 from tqdm import tqdm
-from pvio.torch_tools import SimpleVideoCollectionLoader, ImageDirVideo
+from pvio.torch_tools import SimpleVideoCollectionLoader
+from pvio.video import ImageDirVideo
 import argparse
 from importlib.resources import files
 import yaml

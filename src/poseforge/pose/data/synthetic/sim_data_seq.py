@@ -59,9 +59,9 @@ class SimulatedDataSequence:
         metadata = get_video_metadata(
             synthetic_video_paths[0], cache_metadata, use_cached_metadata
         )
-        self.n_frames = metadata["n_frames"]
-        self._video_frame_size = metadata["frame_size"]  # raw video (may be codec-padded)
-        self.fps = metadata["fps"]
+        self.n_frames = metadata.n_frames
+        self._video_frame_size = metadata.frame_size  # raw video (may be codec-padded)
+        self.fps = metadata.fps
 
         # If original_image_size was not provided manually, extract it from the segmentation labels
         if self.original_image_size is None and simulated_labels_path is not None:

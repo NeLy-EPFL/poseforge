@@ -5,9 +5,7 @@ import logging
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
-from pvio.io import read_frames_from_video, write_frames_to_video, _default_ffmpeg_params_for_video_writing
-level_idx = _default_ffmpeg_params_for_video_writing.index("-level")
-_default_ffmpeg_params_for_video_writing[level_idx + 1] = "5.0"  # allow higher resolution videos for 900x900
+from pvio.io import read_frames_from_video, write_frames_to_video
 
 from poseforge.util.sys import get_hardware_availability
 
@@ -257,7 +255,10 @@ with the same target size from the start.
                 selection = (selection * 255).astype(np.uint8)
                 image[:n_rows, start_col:end_col, :] = selection
             output_frames.append(image.squeeze())
-        write_frames_to_video(output_path, output_frames, fps=fps, ffmpeg_params=_default_ffmpeg_params_for_video_writing)
+        # quality=15 is libx264 CRF 15 (visually lossless), matching the prior
+        # encoder settings. libx264 auto-selects the H.264 level from the frame
+        # size, so the wide full-frame videos no longer need a manual -level bump.
+        write_frames_to_video(output_path, output_frames, fps=fps, quality=15)
 
     @staticmethod
     def load_atomic_batch_frames(
