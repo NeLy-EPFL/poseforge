@@ -9,7 +9,7 @@
 #SBATCH --partition=h100
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
-#SBATCH --output /home/%u/poseforge/scripts_on_cluster/bodyseg_training/output_20260507_tiled_nocoxa_noise05.log
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/bodyseg_training/output_20261125_tiled_nocoxa_b200.log
 
 echo "Hello from $(hostname)"
 
@@ -18,14 +18,14 @@ spack load ffmpeg
 conda activate poseforge
 cd $HOME/poseforge
 
-atomic_batch_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining/atomic_batches"
-out_dir="/scratch/stimpfli/poseforge/pose_estimation/bodyseg/output_20260507_tiled_nocoxa_noise05"
-activation_noise_std=0.5
+atomic_batch_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/bodyseg/output_20260507_tiled_nocoxa_b200"
+activation_noise_std=0.0
 
-feature_extractor_basedir="/scratch/stimpfli/poseforge/style_transfer/contrastive_pretraining/trial_20260504_tiled2variants"
+feature_extractor_basedir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261125/contr912_4var_b200"
 training_cli_path="src/poseforge/pose/bodyseg/scripts/run_bodyseg_training.py"
-contrastive_pretraining_epoch="epoch007"
-contrastive_pretraining_local_step="step000500"
+contrastive_pretraining_epoch="epoch009"
+contrastive_pretraining_local_step="step001000"
 
 echo "Training starting at $(date)"
 
@@ -63,13 +63,11 @@ python -u $training_cli_path \
         "$atomic_batch_base_dir/BO_Gal4_fly3_trial003" \
         "$atomic_batch_base_dir/BO_Gal4_fly3_trial004" \
         "$atomic_batch_base_dir/BO_Gal4_fly3_trial005" \
-        "$atomic_batch_base_dir/BO_Gal4_fly4_trial001" \
-        "$atomic_batch_base_dir/BO_Gal4_fly4_trial002" \
         "$atomic_batch_base_dir/BO_Gal4_fly4_trial003" \
         "$atomic_batch_base_dir/BO_Gal4_fly4_trial004" \
-        "$atomic_batch_base_dir/BO_Gal4_fly4_trial005" \
     --training-data-config.val-data-dirs \
-        "$atomic_batch_base_dir/BO_Gal4_fly5_trial001" \
+	"$atomic_batch_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_batch_base_dir/BO_Gal4_fly4_trial002" \
     --training-data-config.input-image-size 912 912 \
     --training-data-config.atomic-batch-n-samples 32 \
     --training-data-config.atomic-batch-n-variants 2 \

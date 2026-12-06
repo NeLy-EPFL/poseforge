@@ -1,15 +1,15 @@
 #!/bin/bash -l
 
-#SBATCH --job-name keypoints3d_256
+#SBATCH --job-name keypoints3d_fullres
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
 #SBATCH --mem 90GB
-#SBATCH --time 24:00:00
+#SBATCH --time 72:00:00
 #SBATCH --partition=h100
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
-#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_training/output_20260507_tiled_%x.log
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_training/output_20261125_b200_tiled_%x.log
 
 
 echo "Hello from $(hostname)"
@@ -19,21 +19,19 @@ spack load ffmpeg
 conda activate poseforge
 cd $HOME/poseforge
 
-atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining/atomic_batches_256"
-out_dir="/scratch/stimpfli/poseforge/pose_estimation/keypoints3d/trial_20260529_tiled_$SLURM_JOB_NAME"
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261125_b200_tiled"
 activation_noise_std=0.0
 
+feature_extractor_basedir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261125/contr912_4var_b200"
 training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
-
-feature_extractor_basedir="/scratch/stimpfli/poseforge/style_transfer_old/style_transfer/contrastive_pretraining/trial_20260504_tiled2variants"
-contrastive_pretraining_epoch="epoch007"
-contrastive_pretraining_local_step="step000500"
+contrastive_pretraining_epoch="epoch009"
+contrastive_pretraining_local_step="step001000"
 
 echo "Training starting at $(date)"
 
 python -u $training_cli_path \
     --n-epochs 30 \
-    --model-architecture-config.activation-noise-std $activation_noise_std \
     --model-weights-config.feature-extractor-weights \
         "${feature_extractor_basedir}/checkpoints/checkpoint_${contrastive_pretraining_epoch}_${contrastive_pretraining_local_step}.feature_extractor.pth" \
     --training-data-config.train-data-dirs \
@@ -52,14 +50,12 @@ python -u $training_cli_path \
         "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
         "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
         "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
-        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
-        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
         "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
         "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
-        "$atomic_variants_base_dir/BO_Gal4_fly4_trial005" \
     --training-data-config.val-data-dirs \
-        "$atomic_variants_base_dir/BO_Gal4_fly5_trial001" \
-    --training-data-config.input-image-size 256 256 \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+	"$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
     --training-data-config.atomic-batch-n-samples 32 \
     --training-data-config.atomic-batch-n-variants 2 \
     --training-data-config.train-batch-size 32 \
