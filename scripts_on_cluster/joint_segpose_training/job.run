@@ -18,9 +18,9 @@
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
-#SBATCH --mem 120GB
-#SBATCH --time 72:00:00
-#SBATCH --partition=h100
+#SBATCH --mem 92GB
+#SBATCH --time 36:00:00
+#SBATCH --partition=b200
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
 #SBATCH --output /home/%u/poseforge/scripts_on_cluster/joint_segpose_training/output_%x.log
@@ -29,7 +29,7 @@ echo "Hello from $(hostname)"
 
 # h100 spack env (the ~/spack tree the other h100 jobs use). If you ever move
 # this to b200, switch to `. ~/spack-lyra-b200/share/spack/setup-env.sh`.
-. ~/spack/share/spack/setup-env.sh
+. ~/spack-lyra-b200/share/spack/setup-env.sh
 spack load ffmpeg
 # Match the environment used for the 20261125 atomic-batch extraction / the
 # contrastive run (it carries pvio and the flygymv2 deps).

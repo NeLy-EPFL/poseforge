@@ -60,8 +60,8 @@ python -u src/poseforge/pose/contrast/scripts/run_contrastive_pretraining.py \
     --training-data-config.val-data-dirs "$atomic_base/$val_trial" \
     --training-data-config.atomic-batch-n-samples 32 \
     --training-data-config.atomic-batch-n-variants 4 \
-    --training-data-config.train-batch-size 256 \
-    --training-data-config.val-batch-size 256 \
+    --training-data-config.train-batch-size 96 \
+    --training-data-config.val-batch-size 96 \
     --training-data-config.image-size 912 912 \
     --training-data-config.n-workers 4 \
     --optimizer-config.adam-lr 3e-5 \
