@@ -29,6 +29,13 @@ contrastive_pretraining_local_step="step001000"
 
 echo "Training starting at $(date)"
 
+# --selected-original-class-indices below: femur (trochanterfemur) + tibia for
+# all six legs, in the canonical segmentation-label order
+# (23 + leg_index*8 + segment_index; leg order lf, lm, lh, rf, rm, rh;
+# segment_index 1 = trochanterfemur, 2 = tibia). See
+# CANONICAL_SEGMENTATION_LABELS in
+# src/poseforge/style_transfer/scripts/extract_dataset.py.
+#   lf: 24 25   lm: 32 33   lh: 40 41   rf: 48 49   rm: 56 57   rh: 64 65
 python -u $training_cli_path \
     --n_epochs 50 \
     --seed 42 \
@@ -38,12 +45,12 @@ python -u $training_cli_path \
     --model-architecture-config.confidence-method entropy \
     --model-architecture-config.use-prev-mask-prior \
     --selected-original-class-indices \
+        24 25 \
+        32 33 \
         40 41 \
         48 49 \
         56 57 \
         64 65 \
-        72 73 \
-        80 81 \
     --model-weights-config.feature-extractor-weights \
         "${feature_extractor_basedir}/checkpoints/checkpoint_${contrastive_pretraining_epoch}_${contrastive_pretraining_local_step}.feature_extractor.pth" \
     --loss-config.weight-dice 1.0 \

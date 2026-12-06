@@ -34,6 +34,16 @@ echo "Hello from $(hostname)"
 spack load ffmpeg
 conda activate poseforge-flygymv2
 
+# Raise the open-file and process soft limits to their hard maximum. The video
+# dataloader spawns one ffmpeg subprocess per atomic batch across several
+# workers, and each ffmpeg holds several pipe file descriptors. At the default
+# soft limit of 1024 open files these accumulate over an epoch (persistent
+# workers keep them alive across epoch boundaries) until a new ffmpeg cannot
+# open its pipes and fails with "OSError: Could not load meta information".
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+echo "Open-file limit (soft/hard): $(ulimit -Sn)/$(ulimit -Hn); process limit: $(ulimit -Su)/$(ulimit -Hu)"
+
 cd $HOME/poseforge
 echo "Training starting at $(date)"
 

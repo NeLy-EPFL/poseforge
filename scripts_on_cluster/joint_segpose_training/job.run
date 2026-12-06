@@ -18,8 +18,8 @@
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
-#SBATCH --mem 92GB
-#SBATCH --time 36:00:00
+#SBATCH --mem 200GB
+#SBATCH --time 72:00:00
 #SBATCH --partition=b200
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
@@ -29,6 +29,11 @@ echo "Hello from $(hostname)"
 
 # h100 spack env (the ~/spack tree the other h100 jobs use). If you ever move
 # this to b200, switch to `. ~/spack-lyra-b200/share/spack/setup-env.sh`.
+# b200 spack env (the dedicated spack-lyra-b200 tree, matching the 912
+# contrastive b200 job) — NOT the ~/spack tree the h100 jobs use. On b200 the
+# ~80 GB H100 OOM at batch 64/912 goes away (192 GB card); batch stays at the
+# forced minimum (2 variants x 32), since batch size is a memory floor here,
+# not a quality lever.
 . ~/spack-lyra-b200/share/spack/setup-env.sh
 spack load ffmpeg
 # Match the environment used for the 20261125 atomic-batch extraction / the
@@ -44,6 +49,13 @@ training_cli_path="src/poseforge/pose/joint_segpose/scripts/run_joint_training.p
 
 echo "Training starting at $(date)"
 
+# --selected-original-class-indices below: femur (trochanterfemur) + tibia for
+# all six legs, in the canonical segmentation-label order
+# (23 + leg_index*8 + segment_index; leg order lf, lm, lh, rf, rm, rh;
+# segment_index 1 = trochanterfemur, 2 = tibia). See
+# CANONICAL_SEGMENTATION_LABELS in
+# src/poseforge/style_transfer/scripts/extract_dataset.py.
+#   lf: 24 25   lm: 32 33   lh: 40 41   rf: 48 49   rm: 56 57   rh: 64 65
 python -u $training_cli_path \
     --n-epochs 30 \
     --seed 42 \
@@ -54,12 +66,12 @@ python -u $training_cli_path \
     --model-architecture-config.bodyseg.confidence-method entropy \
     --model-architecture-config.bodyseg.final-upsampler-n-hidden-channels 32 \
     --selected-original-class-indices \
+        24 25 \
+        32 33 \
         40 41 \
         48 49 \
         56 57 \
         64 65 \
-        72 73 \
-        80 81 \
     --model-weights-config.feature-extractor-weights IMAGENET1K_V1 \
     --loss-config.weight-pose 1.0 \
     --loss-config.weight-bodyseg 1.0 \
@@ -92,7 +104,7 @@ python -u $training_cli_path \
     --training-data-config.input-image-size 912 912 \
     --training-data-config.atomic-batch-n-samples 32 \
     --training-data-config.atomic-batch-n-variants 2 \
-    --training-data-config.train-batch-size 32 \
+    --training-data-config.train-batch-size 96 \
     --training-data-config.val-batch-size 32 \
     --training-data-config.num-workers 8 \
     --optimizer-config.learning-rate-encoder 3e-5 \

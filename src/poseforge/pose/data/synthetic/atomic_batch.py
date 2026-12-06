@@ -2,6 +2,7 @@ import torch
 import numpy as np
 import h5py
 import logging
+import random
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
@@ -107,12 +108,87 @@ class AtomicBatchDataset(Dataset):
         if load_prev_body_segment_maps:
             self.label_keys.append("body_seg_maps_prev")
 
+        # Indices of atomic batches that turned out to be unreadable (e.g.
+        # truncated .mp4 or zero-byte .h5 from an interrupted extraction).
+        # Populated lazily in __getitem__ the first time a read fails, so we
+        # neither re-decode a known-bad file nor pick it as a substitute. Each
+        # DataLoader worker process owns its own copy (the dataset is forked),
+        # which is fine: every worker just learns the bad set independently.
+        self._known_bad_indices: set[int] = set()
+
     def __len__(self):
         return len(self.atomic_batches)
 
     def __getitem__(self, idx):
         if idx < 0 or idx >= len(self):
             raise IndexError("Index out of range.")
+        # Guard the whole load so that a single unreadable atomic batch cannot
+        # crash a multi-hour training run. Interrupted extractions routinely
+        # leave behind truncated .mp4 files (valid container header, undecodable
+        # frames) and zero-byte / truncated .h5 files that pass the up-front
+        # mp4/h5 pairing check but blow up only when actually read here. On
+        # failure we log a loud one-time-per-file warning and substitute a
+        # different, readable atomic batch so the returned item keeps the
+        # expected shape and the batch stays full. Clean the pool to recover
+        # the lost samples; the substitution only keeps training alive.
+        try:
+            return self._load_atomic_batch_item(idx)
+        except Exception as load_exception:
+            self._register_unreadable_atomic_batch(idx, load_exception)
+            return self._load_substitute_atomic_batch_item(idx)
+
+    def _register_unreadable_atomic_batch(self, idx: int, exception: Exception):
+        """Record a bad atomic batch index and warn once per file."""
+        if idx in self._known_bad_indices:
+            return
+        self._known_bad_indices.add(idx)
+        mp4_path, _ = self.atomic_batches[idx]
+        logging.warning(
+            "UNREADABLE ATOMIC BATCH skipped: %s (%s: %s). Substituting a "
+            "different atomic batch to keep training alive. %d unreadable "
+            "atomic batch(es) seen so far in this worker. These are almost "
+            "always truncated/partial files from an interrupted extraction; "
+            "clean the pool to recover the lost samples.",
+            mp4_path,
+            type(exception).__name__,
+            exception,
+            len(self._known_bad_indices),
+        )
+
+    def _load_substitute_atomic_batch_item(self, failed_idx: int):
+        """Load a different, readable atomic batch in place of a bad one.
+
+        Keeps the returned item's shape identical to a normal item so the
+        default collate still stacks a full batch. Retries are bounded so a
+        badly corrupted pool fails loudly instead of looping forever.
+        """
+        n_atomic_batches = len(self.atomic_batches)
+        # New RNG per call (rare error path): seeded from system entropy so
+        # workers do not all substitute identically, and the main sampling
+        # RNG is left untouched.
+        substitute_rng = random.Random()
+        max_attempts = min(n_atomic_batches, 50)
+        for _ in range(max_attempts):
+            substitute_idx = substitute_rng.randrange(n_atomic_batches)
+            if (
+                substitute_idx == failed_idx
+                or substitute_idx in self._known_bad_indices
+            ):
+                continue
+            try:
+                return self._load_atomic_batch_item(substitute_idx)
+            except Exception as substitute_exception:
+                self._register_unreadable_atomic_batch(
+                    substitute_idx, substitute_exception
+                )
+        raise RuntimeError(
+            f"Could not load any readable atomic batch after {max_attempts} "
+            f"attempts ({len(self._known_bad_indices)} known unreadable out of "
+            f"{n_atomic_batches}). The data pool appears badly corrupted — run "
+            "the deep-scan cleanup before training."
+        )
+
+    def _load_atomic_batch_item(self, idx):
         mp4_path, h5_path = self.atomic_batches[idx]
 
         # Load frames data
