@@ -6,6 +6,8 @@ from pathlib import Path
 from time import time
 from typing import Callable
 
+import matplotlib.pyplot as plt
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
@@ -21,12 +23,17 @@ from poseforge.pose.data.synthetic import (
 from poseforge.pose.consistency import cross_style_consistency_loss
 from poseforge.pose.joint_segpose.model import JointSegPoseModel
 from poseforge.pose.keypoints3d.model import Pose2p5DLoss
+from poseforge.util import plot
 from poseforge.util.ml import count_module_parameters, count_optimizer_parameters
 from poseforge.util.sys import (
     check_mixed_precision_status,
     clear_memory_cache,
     set_random_seed,
 )
+
+# Number of samples from the current training batch to render into the
+# TensorBoard visualizations logged at each validation step.
+N_TRAIN_VISUALIZATION_SAMPLES = 3
 
 
 class JointSegPosePipeline:
@@ -241,6 +248,17 @@ class JointSegPosePipeline:
                     step_idx % artifacts_config.validation_interval == 0
                     and step_idx > 0
                 ):
+                    # Capture a few samples from the CURRENT training batch for
+                    # the keypoint- and segmentation-prediction overlays logged
+                    # below. Done before the `del` frees these tensors, and on
+                    # the training batch so the overlays show train-set fit.
+                    train_visualization = self._capture_train_visualization(
+                        frames=frames,
+                        gt_xy=xy_labels,
+                        pred=pred,
+                        gt_seg=target_indices,
+                        n_samples=N_TRAIN_VISUALIZATION_SAMPLES,
+                    )
                     del (
                         atomic_batches_frames,
                         atomic_batches_sim_data,
@@ -263,6 +281,7 @@ class JointSegPosePipeline:
                         within_epoch_step_idx=step_idx,
                         n_batches_per_epoch=n_batches_per_epoch,
                         val_loss_dict=val_loss_dict,
+                        train_visualization=train_visualization,
                     )
                     clear_memory_cache()
 
@@ -519,6 +538,7 @@ class JointSegPosePipeline:
         within_epoch_step_idx: int,
         n_batches_per_epoch: int,
         val_loss_dict: dict[str, float],
+        train_visualization: dict[str, torch.Tensor] | None = None,
     ) -> None:
         global_step_idx = epoch_idx * n_batches_per_epoch + within_epoch_step_idx
         log_str = (
@@ -529,6 +549,173 @@ class JointSegPosePipeline:
             log_str += f"{key}: {value:.4f}, "
             writer.add_scalar(f"val/loss/{key}", value, global_step_idx)
         logging.info(log_str)
+
+        # Training-set keypoint- and segmentation-prediction overlays. Logged
+        # under `train/` because they are drawn from the current training batch,
+        # alongside the validation scalars so both land at the same step.
+        if train_visualization is not None:
+            try:
+                keypoints_figure = self._create_keypoints_overlay_figure(
+                    train_visualization
+                )
+                writer.add_figure(
+                    "train/keypoints_overlay", keypoints_figure, global_step_idx
+                )
+                plt.close(keypoints_figure)
+
+                segmentation_figure = self._create_segmentation_overlay_figure(
+                    train_visualization
+                )
+                writer.add_figure(
+                    "train/segmentation_overlay", segmentation_figure, global_step_idx
+                )
+                plt.close(segmentation_figure)
+            except Exception as error:
+                logging.warning(
+                    f"Failed to create training visualization: {error}"
+                )
+
+    @staticmethod
+    def _capture_train_visualization(
+        *,
+        frames: torch.Tensor,
+        gt_xy: torch.Tensor,
+        pred: dict[str, dict[str, torch.Tensor]],
+        gt_seg: torch.Tensor,
+        n_samples: int,
+    ) -> dict[str, torch.Tensor]:
+        """Detach a few samples of the current training batch for overlays.
+
+        Returns CPU tensors for the first ``n_samples`` elements:
+            frames    (n, 3, H, W) float in [0, 1]
+            gt_xy     (n, n_keypoints, 2) ground-truth keypoints, input pixels
+            pred_xy   (n, n_keypoints, 2) predicted keypoints, input pixels
+            gt_seg    (n, H, W) ground-truth segmentation class indices
+            pred_seg  (n, H, W) predicted segmentation class indices (argmax)
+        """
+        n = min(n_samples, frames.shape[0])
+        pred_segmentation = pred["bodyseg"]["logits"][:n].argmax(dim=1)
+        return {
+            "frames": frames[:n].detach().float().cpu(),
+            "gt_xy": gt_xy[:n].detach().float().cpu(),
+            "pred_xy": pred["pose"]["pred_xy"][:n].detach().float().cpu(),
+            "gt_seg": gt_seg[:n].detach().cpu(),
+            "pred_seg": pred_segmentation.detach().cpu(),
+        }
+
+    @staticmethod
+    def _create_keypoints_overlay_figure(
+        visualization: dict[str, torch.Tensor],
+    ) -> plt.Figure:
+        """Frame with ground-truth and predicted keypoints overlaid per sample.
+
+        Ground-truth keypoints are drawn as green circles, predictions as red
+        crosses, and a thin gray line joins each matched pair so the per-point
+        error is visible at a glance.
+        """
+        frames = visualization["frames"]
+        gt_xy = visualization["gt_xy"].numpy()
+        pred_xy = visualization["pred_xy"].numpy()
+
+        n_samples = frames.shape[0]
+        figure, axes = plt.subplots(
+            n_samples, 1, figsize=(6, 6 * n_samples), squeeze=False
+        )
+
+        for sample_idx in range(n_samples):
+            axis = axes[sample_idx, 0]
+            input_image = frames[sample_idx].permute(1, 2, 0).numpy()  # (H, W, 3)
+            image_height, image_width = input_image.shape[:2]
+            axis.imshow(np.clip(input_image, 0, 1), interpolation="nearest")
+
+            gt_points = gt_xy[sample_idx]  # (n_keypoints, 2)
+            pred_points = pred_xy[sample_idx]  # (n_keypoints, 2)
+
+            # Connector lines between matched ground-truth and predicted points.
+            for keypoint_idx in range(gt_points.shape[0]):
+                axis.plot(
+                    [gt_points[keypoint_idx, 0], pred_points[keypoint_idx, 0]],
+                    [gt_points[keypoint_idx, 1], pred_points[keypoint_idx, 1]],
+                    color="white",
+                    linewidth=0.6,
+                    alpha=0.6,
+                    zorder=2,
+                )
+
+            axis.scatter(
+                gt_points[:, 0],
+                gt_points[:, 1],
+                s=28,
+                facecolors="none",
+                edgecolors="lime",
+                linewidths=1.2,
+                label="ground truth",
+                zorder=3,
+            )
+            axis.scatter(
+                pred_points[:, 0],
+                pred_points[:, 1],
+                s=28,
+                c="red",
+                marker="x",
+                linewidths=1.2,
+                label="prediction",
+                zorder=4,
+            )
+
+            axis.set_xlim(0, image_width)
+            axis.set_ylim(image_height, 0)
+            axis.set_title(f"Sample {sample_idx + 1}: keypoints")
+            axis.axis("off")
+            if sample_idx == 0:
+                axis.legend(loc="upper right", fontsize=8, framealpha=0.7)
+
+        figure.tight_layout()
+        return figure
+
+    def _create_segmentation_overlay_figure(
+        self,
+        visualization: dict[str, torch.Tensor],
+    ) -> plt.Figure:
+        """Ground-truth vs predicted segmentation overlays per sample.
+
+        Two columns (ground truth, prediction); each cell blends the input
+        frame with the class-colored segmentation map.
+        """
+        color_palette = np.asarray(
+            plot.get_segmentation_color_palette(n_classes=self.model.bodyseg.n_classes),
+            dtype=np.float32,
+        )
+
+        frames = visualization["frames"]
+        gt_seg = visualization["gt_seg"].numpy().astype(np.int64)
+        pred_seg = visualization["pred_seg"].numpy().astype(np.int64)
+
+        n_samples = frames.shape[0]
+        figure, axes = plt.subplots(
+            n_samples, 2, figsize=(10, 4 * n_samples), squeeze=False
+        )
+
+        for sample_idx in range(n_samples):
+            input_image = frames[sample_idx].permute(1, 2, 0).numpy()  # (H, W, 3)
+            target_rgb = color_palette[gt_seg[sample_idx]]  # (H, W, 3)
+            prediction_rgb = color_palette[pred_seg[sample_idx]]  # (H, W, 3)
+
+            target_overlay = np.clip(0.6 * input_image + 0.4 * target_rgb, 0, 1)
+            prediction_overlay = np.clip(
+                0.6 * input_image + 0.4 * prediction_rgb, 0, 1
+            )
+
+            axes[sample_idx, 0].imshow(target_overlay, interpolation="nearest")
+            axes[sample_idx, 0].set_title(f"Sample {sample_idx + 1}: ground truth")
+            axes[sample_idx, 0].axis("off")
+
+            axes[sample_idx, 1].imshow(prediction_overlay, interpolation="nearest")
+            axes[sample_idx, 1].set_title(f"Sample {sample_idx + 1}: prediction")
+            axes[sample_idx, 1].axis("off")
+
+        figure.tight_layout()
+        return figure
 
     @staticmethod
     def _save_checkpoint(
