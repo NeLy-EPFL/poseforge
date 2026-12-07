@@ -44,14 +44,67 @@ lossy at the thinnest leg tips — fine for centering crops, but **check the
 preview overlays** before training. For pixel-exact labels instead (reads the
 simulation h5 directly), use `../mask_prep/extract_bodypart_masks.run`.
 
-## Step 2 — train (once masks exist)
+## Augmentation (all six models)
+
+Every crop now gets a **±15 px translation jitter** (reduced from ±50) and a
+**±10° in-plane rotation** (`--crop_rotation_deg`), applied about the crop center
+before the window is cut (so corners pull in real surrounding pixels, not black).
+Domain A and B get independent rotation angles.
+
+## Legs → two joint-centered models
+
+The whole-legs model is replaced by **two leg models centered on a joint keypoint**
+instead of the legs-mask centroid (`--joint_crop`):
+
+- `legs_femurtibia` — centers on the **femur–tibia joint** (proximal end of `<leg>_tibia`).
+- `legs_tibiatarsus` — centers on the **tibia–tarsus joint** (proximal end of `<leg>_tarsus1`).
+
+Each sample picks one of the 6 legs at random. These two models still load
+`trainA_legs_mask` as the A silhouette, but the crop **center** comes from the
+keypoint, not the mask.
+
+### Extra prerequisite for the two leg models — keypoint NPZ
+
+`--joint_crop` reads leg-segment endpoints from a keypoint annotation NPZ:
+
+    <dataroot>/annotations/trainA_bodyparts.npz   (and testA_bodyparts.npz)
+
+`[N, K, 2, 2]` with keys `rel_paths` / `xy` / `segment_names`, where `segment_names`
+includes `<leg>_tibia` and `<leg>_tarsus1` for all six legs. **The frame `rel_paths`
+must match this dataset's `trainA/`/`testA/` image paths** (for example
+`trainA/<stem>.jpg`), with xy in those images' pixel coordinates. If the NPZ is
+missing the run aborts at startup with a clear message. Override the location with
+`--joint_annotation_root` / `--joint_annotation_suffix`.
+
+These come from the **synthetic (domain-A) NeuroMechFly** keypoints, so the NPZ is
+generated the same filename-driven way as the per-part masks: Step 1b reads the
+domain-A image names already on disk, recovers each `(trial, segment, subsegment,
+frame)`, and reads the leg keypoints for exactly those frames from each subsegment's
+`processed_simulation_data.h5` — no frame reselection, so the annotations align 1:1
+with the images and masks. The four mask-centroid models do not need this.
+
+## Step 1b — write the leg-joint keypoint NPZ (CPU job, leg models only)
 
 ```bash
-sbatch exp_bodypart.run legs
+sbatch ../mask_prep/extract_bodypart_annotations.run
+```
+
+It writes `annotations/trainA_bodyparts.npz` + `annotations/testA_bodyparts.npz`
+under the dataset root. **`DATASET_DIR` in that run file must be the SAME dataset
+`exp_bodypart.run` trains on** (so `--joint_crop` finds the NPZ), and
+`NMF_RENDERING_DIR` must be the SAME NeuroMechFly tree the dataset was extracted
+from (same as `extract_bodypart_masks_from_segmentation.run`). Underlying script:
+`src/poseforge/style_transfer/scripts/extract_bodypart_annotations.py`.
+
+## Step 2 — train (once masks + the keypoint NPZ exist)
+
+```bash
 sbatch exp_bodypart.run head
 sbatch exp_bodypart.run thorax
 sbatch exp_bodypart.run abdomen
 sbatch exp_bodypart.run wings
+sbatch exp_bodypart.run legs_femurtibia
+sbatch exp_bodypart.run legs_tibiatarsus
 ```
 
 ## Inference caveat (why this is a test, not the default)

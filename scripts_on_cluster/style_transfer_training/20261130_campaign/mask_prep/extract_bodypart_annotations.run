@@ -1,0 +1,60 @@
+#!/bin/bash -l
+
+# CPU job: write leg-joint keypoint annotations (annotations/trainA_bodyparts.npz,
+# annotations/testA_bodyparts.npz) for an ALREADY-extracted dataset. Required ONLY
+# by the two leg-joint models of E3 (legs_femurtibia, legs_tibiatarsus); the four
+# mask-centroid models (head/thorax/abdomen/wings) do not need it.
+#
+# Filename-driven, exactly like extract_bodypart_masks.run: it reads the existing
+# domain-A (synthetic) image names, recovers each (trial, segment, subsegment,
+# frame), and reads the leg keypoints for exactly those frames from the simulation
+# h5 -- no video decode, no frame reselection, so the annotations are guaranteed
+# aligned to the images (and masks) on disk. A wrong NMF_RENDERING_DIR fails loudly
+# (missing h5 -> warning + skip); it cannot silently misalign.
+#
+# IMPORTANT: DATASET_DIR below MUST be the SAME dataset the E3 models train on
+# (exp_bodypart.run's DATASET_PATH), so --joint_crop finds the NPZ at
+# <DATASET_PATH>/annotations/. Note that extract_bodypart_masks.run currently
+# points at a DIFFERENT dataset name (aymanns2022_pseudocolor_spotlight_dataset_gray)
+# than exp_bodypart.run (aymanns2022_multiprior_spotlight_dataset) -- reconcile
+# those so the masks AND the annotations both live under the dataset being trained.
+
+#SBATCH --job-name st_bodypart_annotations
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 10
+#SBATCH --mem 65GB
+#SBATCH --time 3:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/mask_prep/output_%x_%j.log
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+conda activate poseforge
+
+PROJECT_ROOT="/home/$USER/poseforge"
+cd "$PROJECT_ROOT"
+
+# The already-extracted dataset the E3 models train on (same as exp_bodypart.run's
+# DATASET_PATH). The NPZs are written under "$DATASET_DIR/annotations/".
+DATASET_DIR="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
+# Directory of NeuroMechFly renderings holding the per-subsegment
+# processed_simulation_data.h5 files. MUST be the SAME tree this dataset was
+# extracted from (same as extract_bodypart_masks.run's NMF_RENDERING_DIR).
+NMF_RENDERING_DIR="/scratch/$USER/poseforge/data/bulk_data"
+NUM_WORKERS=$SLURM_CPUS_PER_TASK
+
+echo "Writing leg-joint annotations at $(date)"
+echo "  dataset:        $DATASET_DIR"
+echo "  nmf renderings: $NMF_RENDERING_DIR"
+
+python -u src/poseforge/style_transfer/scripts/extract_bodypart_annotations.py \
+    --dataset-dir "$DATASET_DIR" \
+    --nmf-rendering-dir "$NMF_RENDERING_DIR" \
+    --num-workers "$NUM_WORKERS"
+
+echo "Done at $(date). Expect annotations/trainA_bodyparts.npz + testA_bodyparts.npz."
+echo "Spot-check: the NPZ rel_paths must match the trainA/testA image names 1:1."

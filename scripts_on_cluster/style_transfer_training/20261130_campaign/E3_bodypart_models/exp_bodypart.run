@@ -1,20 +1,28 @@
 #!/bin/bash -l
 
-# Per-body-part style-transfer model (one of {head, thorax, abdomen, legs}).
-# Usage:  sbatch exp_bodypart.run <part>
+# Per-body-part style-transfer model.
+# Usage:  sbatch exp_bodypart.run <head|thorax|abdomen|wings|legs_femurtibia|legs_tibiatarsus>
 #
-# Reuses the --foreground_crop machinery with --bodypart_crop: --a_mask_dirname
-# points at a PER-PART mask directory, and every crop is centered on the
-# CENTROID of that part mask (plus a small jitter), with the SAME window
-# mirrored onto domain B so both domains always frame this one part. No
-# curriculum -- the task is a single part with consistent framing, so we focus
-# on it from epoch 0. The task is easier, so a ~1 day budget is enough.
+# Reuses the --foreground_crop machinery with --bodypart_crop. Two centering modes:
+#   * head / thorax / abdomen / wings: --a_mask_dirname points at a PER-PART mask
+#     directory and every crop is centered on the CENTROID of that part mask.
+#   * legs_femurtibia / legs_tibiatarsus: --joint_crop centers each crop on a LEG
+#     JOINT keypoint (femur-tibia or tibia-tarsus), picking one of the 6 legs at
+#     random per sample. The whole-legs mask (trainA_legs_mask) is still loaded as
+#     the A silhouette.
+# Either way a small jitter (+/-15px) plus a +/-10 deg in-plane rotation
+# (--crop_rotation_deg) are applied for augmentation, and the SAME window is
+# mirrored onto domain B. No curriculum -- consistent framing from epoch 0.
+# ~1 day budget each.
 #
-# PREREQUISITE (not yet built -- see README.md): per-part mask directories
-#   <dataroot>/trainA_<part>_mask/  and  <dataroot>/testA_<part>_mask/
-# produced by extending extract_dataset.py to write masks grouped by the
-# segmentation `keys`. Confirm the head/thorax/abdomen/legs key grouping
-# (abdomen separability in particular) before extracting.
+# PREREQUISITES:
+#   * mask parts: <dataroot>/trainA_<part>_mask/ + testA_<part>_mask/
+#     (mask_prep/extract_bodypart_masks_from_segmentation.run).
+#   * joint-leg models ONLY: a keypoint annotation NPZ per split with leg-segment
+#     endpoints, at <dataroot>/annotations/<split>A_bodyparts.npz ([N, K, 2, 2],
+#     keys rel_paths / xy / segment_names, as written by
+#     src/poseforge/style_transfer/scripts/extract_dataset_bodypart.py). The
+#     frame rel_paths must match this dataset's trainA/testA image paths.
 
 #SBATCH --job-name cut_bodypart
 #SBATCH --nodes 1
@@ -29,7 +37,23 @@
 
 set -euo pipefail
 
-PART="${1:?usage: sbatch exp_bodypart.run <head|thorax|abdomen|wings|legs>}"
+PART="${1:?usage: sbatch exp_bodypart.run <head|thorax|abdomen|wings|legs_femurtibia|legs_tibiatarsus>}"
+
+# Resolve the A mask dir and (for the leg-joint models) the joint-crop flags.
+JOINT_ARGS=()
+case "$PART" in
+  head|thorax|abdomen|wings)
+    PART_MASK_DIRNAME="trainA_${PART}_mask" ;;
+  legs_femurtibia)
+    PART_MASK_DIRNAME="trainA_legs_mask"
+    JOINT_ARGS=(--joint_crop --joint_name femur_tibia) ;;
+  legs_tibiatarsus)
+    PART_MASK_DIRNAME="trainA_legs_mask"
+    JOINT_ARGS=(--joint_crop --joint_name tibia_tarsus) ;;
+  *)
+    echo "unknown part '$PART' (expected head|thorax|abdomen|wings|legs_femurtibia|legs_tibiatarsus)" >&2
+    exit 1 ;;
+esac
 
 echo "Hello from $(hostname) -- body part: $PART"
 
@@ -59,13 +83,14 @@ NETG="stylegan2"
 LAMBDA_GAN=0.1
 LR_POLICY="linear"
 
-# >>> Per-part crop (centroid-centered, no curriculum) <<<
-# Every crop is centered on the centroid of the part mask and the SAME window is
-# mirrored onto domain B, so both domains always frame this one part. No
-# whole-frame curriculum: focus on the part from epoch 0.
-PART_MASK_DIRNAME="trainA_${PART}_mask"   # per-part mask dir under <dataroot>
-BODYPART_CROP_JITTER=50                   # +/- px jitter around the centroid
-FG_START_EPOCH=0                          # crops active from epoch 0
+# >>> Per-part crop (centroid- or joint-centered, no curriculum) <<<
+# The crop is centered on the part-mask centroid (or, for the leg-joint models, a
+# leg joint keypoint) and the SAME window is mirrored onto domain B. No whole-frame
+# curriculum: focus on the part from epoch 0. PART_MASK_DIRNAME / JOINT_ARGS were
+# resolved above from $PART.
+BODYPART_CROP_JITTER=15                    # +/- px translation jitter (reduced from 50)
+CROP_ROTATION_DEG=10                       # +/- deg in-plane rotation augmentation
+FG_START_EPOCH=0                           # crops active from epoch 0
 
 # crop_size is the zoom window taken from the native frame; load_size / preprocess
 # are only used by the (never-taken) whole-frame path.
@@ -94,7 +119,8 @@ mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "$WANDB_DIR" "$OUT_BASEDIR"
 export WANDB_DIR
 
 cd "$PROJECT_ROOT"
-echo "ARM: body part '$PART'  (mask=$PART_MASK_DIRNAME, centroid crop +/-${BODYPART_CROP_JITTER}px,"
+echo "ARM: body part '$PART'  (mask=$PART_MASK_DIRNAME, jitter +/-${BODYPART_CROP_JITTER}px,"
+echo "     rotation +/-${CROP_ROTATION_DEG}deg, joint_args='${JOINT_ARGS[*]:-none}',"
 echo "     B mirrors the A window, no curriculum, batch=$BATCH_SIZE)"
 echo "Training starting at $(date)"
 
@@ -122,7 +148,9 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --bodypart_crop \
     --a_mask_dirname "$PART_MASK_DIRNAME" \
     --bodypart_crop_jitter "$BODYPART_CROP_JITTER" \
+    --crop_rotation_deg "$CROP_ROTATION_DEG" \
     --foreground_crop_start_epoch "$FG_START_EPOCH" \
+    ${JOINT_ARGS[@]:+"${JOINT_ARGS[@]}"} \
     --lr_policy "$LR_POLICY"
 
 echo "Training ends at $(date)"
