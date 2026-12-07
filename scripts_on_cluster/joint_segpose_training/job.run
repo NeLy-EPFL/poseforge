@@ -27,6 +27,8 @@
 
 echo "Hello from $(hostname)"
 
+# h100 spack env (the ~/spack tree the other h100 jobs use). If you ever move
+# this to b200, switch to `. ~/spack-lyra-b200/share/spack/setup-env.sh`.
 # b200 spack env (the dedicated spack-lyra-b200 tree, matching the 912
 # contrastive b200 job) — NOT the ~/spack tree the h100 jobs use. On b200 the
 # ~80 GB H100 OOM at batch 64/912 goes away (192 GB card); batch stays at the
