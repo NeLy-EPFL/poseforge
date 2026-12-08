@@ -1,0 +1,62 @@
+#!/bin/bash -l
+
+#SBATCH --job-name keypoints3d_diaglabels
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 06:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_training/diag_labels_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+# Trained model output directory (must contain configs/ and checkpoints/).
+model_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261125_b200_tiled"
+
+# Where the atomic batches live (same base dir used for training).
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+
+# Where to write the diagnostics.
+out_dir="${model_dir}/label_diagnostics"
+
+diagnostic_cli_path="src/poseforge/pose/keypoints3d/scripts/diagnose_label_errors.py"
+
+echo "Diagnostics starting at $(date)"
+
+# Run over ALL train + val trials so every labelled frame is checked. Add or
+# remove trial directories here to match the set you want to audit.
+python -u $diagnostic_cli_path \
+    --model-dir "$model_dir" \
+    --output-dir "$out_dir" \
+    --top-k 80 \
+    --device cuda \
+    --data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+
+echo "Diagnostics ends at $(date)"
