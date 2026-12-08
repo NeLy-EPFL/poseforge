@@ -9,7 +9,7 @@
 #SBATCH --partition=h100
 #SBATCH --qos=normal
 #SBATCH --gres=gpu:1
-#SBATCH --output /home/%u/poseforge/scripts_on_cluster/bodyseg_training/output_20261125_tiled_nocoxa_b200.log
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/bodyseg_training/output_20261125_tiled_nocoxa_b200_noprev.log
 
 echo "Hello from $(hostname)"
 
@@ -19,7 +19,7 @@ conda activate poseforge
 cd $HOME/poseforge
 
 atomic_batch_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
-out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/bodyseg/output_20260507_tiled_nocoxa_b200"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/bodyseg/output_20260507_tiled_nocoxa_b200_noprev"
 activation_noise_std=0.0
 
 feature_extractor_basedir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261125/contr912_4var_b200"
@@ -43,7 +43,6 @@ python -u $training_cli_path \
     --model-architecture-config.activation-noise-std $activation_noise_std \
     --model-architecture-config.final-upsampler-n-hidden-channels 32 \
     --model-architecture-config.confidence-method entropy \
-    --model-architecture-config.use-prev-mask-prior \
     --selected-original-class-indices \
         24 25 \
         32 33 \
