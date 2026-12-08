@@ -70,9 +70,21 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from poseforge.pose.data.synthetic import AtomicBatchDataset
-from poseforge.neuromechfly.constants import keypoint_segments_canonical
 from poseforge.pose.keypoints3d import Pose2p5DModel, Pose2p5DPipeline
 from poseforge.pose.keypoints3d import config as keypoints3d_config
+
+
+# The 32 canonical keypoint names, 6 legs x 5 links + 2 pedicels. This is
+# duplicated verbatim from poseforge.neuromechfly.constants.keypoint_segments_canonical
+# ON PURPOSE: importing that module pulls in `flygym` (and transitively
+# `mediapy`), which fails to import under some cluster environments and is not
+# needed here. The ordering must stay identical to the canonical list, because
+# it labels the model's prediction channels.
+_LEG_KEYPOINT_LINKS = ["ThC", "CTr", "FTi", "TiTa", "Claw"]
+_LEGS = [f"{side}{position}" for side in "LR" for position in "FMH"]
+keypoint_segments_canonical = [
+    f"{leg}{link}" for leg in _LEGS for link in _LEG_KEYPOINT_LINKS
+] + ["LPedicel", "RPedicel"]
 
 
 # --------------------------------------------------------------------------- #
