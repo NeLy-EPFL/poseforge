@@ -1,8 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
 
+from poseforge.dust.augmentation import DustAugmentationConfig
 from poseforge.util import SerializableDataClass
 
 
@@ -78,6 +79,12 @@ class TrainingDataConfig(SerializableDataClass):
     val_batch_size: int
     # Number of workers for data loading. Use number of CPU cores if None.
     n_workers: int | None = None
+    # Live dust / wall augmentation applied inside the training data loader.
+    # Disabled by default; enable it and set the library/statistics paths to
+    # train on freshly dusted frames without a second pre-extraction pass.
+    dust_augmentation_config: DustAugmentationConfig = field(
+        default_factory=DustAugmentationConfig
+    )
 
 
 @dataclass(frozen=True)

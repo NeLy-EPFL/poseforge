@@ -1,0 +1,112 @@
+#!/bin/bash -l
+
+#SBATCH --job-name bodyseg-dusty
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/bodyseg_training/output_20261125_tiled_nocoxa_b200_noprev_dusty.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+atomic_batch_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/bodyseg/output_20260507_tiled_nocoxa_b200_noprev_dusty"
+activation_noise_std=0.0
+
+feature_extractor_basedir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261125/contr912_4var_b200"
+training_cli_path="src/poseforge/pose/bodyseg/scripts/run_bodyseg_training.py"
+contrastive_pretraining_epoch="epoch009"
+contrastive_pretraining_local_step="step001000"
+
+# Dust / wall libraries extracted by scripts_on_cluster/add_dust/extract_dust.run
+# and extract_walls.run. Dust and walls are composited onto each full-frame
+# image on the fly inside the training data loader (no dusty atomic batches on
+# disk), each at its own measured presence probability, with fresh randomness
+# every epoch. Only the training set is dusted; validation stays clean. Dust is a
+# brightness-only imaging artifact, so the segmentation labels are unchanged (the
+# model learns to segment through dust). Omit the wall flags below to add dust only.
+dust_dir="/work/upramdya/stimpfli/poseforge/dust"
+
+echo "Training starting at $(date)"
+
+# --selected-original-class-indices below: femur (trochanterfemur) + tibia for
+# all six legs, in the canonical segmentation-label order
+# (23 + leg_index*8 + segment_index; leg order lf, lm, lh, rf, rm, rh;
+# segment_index 1 = trochanterfemur, 2 = tibia). See
+# CANONICAL_SEGMENTATION_LABELS in
+# src/poseforge/style_transfer/scripts/extract_dataset.py.
+#   lf: 24 25   lm: 32 33   lh: 40 41   rf: 48 49   rm: 56 57   rh: 64 65
+python -u $training_cli_path \
+    --n_epochs 50 \
+    --seed 42 \
+    --model-architecture-config.n-classes 13 \
+    --model-architecture-config.activation-noise-std $activation_noise_std \
+    --model-architecture-config.final-upsampler-n-hidden-channels 32 \
+    --model-architecture-config.confidence-method entropy \
+    --selected-original-class-indices \
+        24 25 \
+        32 33 \
+        40 41 \
+        48 49 \
+        56 57 \
+        64 65 \
+    --model-weights-config.feature-extractor-weights \
+        "${feature_extractor_basedir}/checkpoints/checkpoint_${contrastive_pretraining_epoch}_${contrastive_pretraining_local_step}.feature_extractor.pth" \
+    --loss-config.weight-dice 1.0 \
+    --loss-config.weight-ce 1.0 \
+    --training-data-config.train-data-dirs \
+        "$atomic_batch_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_batch_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_batch_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_batch_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_batch_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_batch_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_batch_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_batch_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_batch_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_batch_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_batch_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_batch_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_batch_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_batch_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_batch_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_batch_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+	"$atomic_batch_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_batch_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 32 \
+    --training-data-config.val-batch-size 32\
+    --training-data-config.n-workers 8 \
+    --training-data-config.dust-augmentation-config.enabled \
+    --training-data-config.dust-augmentation-config.dust-library-path \
+        "$dust_dir/dust_library.npz" \
+    --training-data-config.dust-augmentation-config.dust-statistics-path \
+        "$dust_dir/dust_statistics.json" \
+    --training-data-config.dust-augmentation-config.wall-library-path \
+        "$dust_dir/wall_library.npz" \
+    --training-data-config.dust-augmentation-config.wall-statistics-path \
+        "$dust_dir/wall_statistics.json" \
+    --optimizer-config.learning-rate-encoder 3e-5 \
+    --optimizer-config.learning-rate-deconv 3e-4 \
+    --optimizer-config.learning-rate-segmentation-head 3e-4 \
+    --optimizer-config.weight-decay 1e-5 \
+    --training-artifacts-config.output-basedir \
+        "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 1000 \
+    --training-artifacts-config.validation-interval 1000 \
+    --training-artifacts-config.n-batches-per-validation 100
+
+echo "Training ends at $(date)"

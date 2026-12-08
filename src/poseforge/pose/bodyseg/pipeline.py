@@ -420,6 +420,7 @@ class BodySegmentationPipeline:
             n_channels=3,
             pin_memory=True,
             drop_last=True,
+            dust_augmentation_config=data_config.dust_augmentation_config,
         )
 
     def _init_validation_dataset_and_dataloader(

@@ -14,6 +14,10 @@ Each has its own measured *presence probability* (:mod:`poseforge.dust.statistic
 applied independently at compositing time (:mod:`poseforge.dust.compositing`).
 """
 
+from poseforge.dust.augmentation import (
+    DustAugmentationConfig,
+    DustFrameAugmentor,
+)
 from poseforge.dust.compositing import (
     add_artifacts_to_frames,
     add_dust,
@@ -53,6 +57,8 @@ from poseforge.dust.walls import (
 )
 
 __all__ = [
+    "DustAugmentationConfig",
+    "DustFrameAugmentor",
     "add_artifacts_to_frames",
     "add_dust",
     "add_wall",

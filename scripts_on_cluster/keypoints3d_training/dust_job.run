@@ -1,0 +1,87 @@
+#!/bin/bash -l
+
+#SBATCH --job-name keypoints3d_dusty
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_training/output_20261125_b200_tiled_dusty_%x.log
+
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_912"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261125_b200_tiled_dusty"
+activation_noise_std=0.0
+
+feature_extractor_basedir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261125/contr912_4var_b200"
+training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
+contrastive_pretraining_epoch="epoch009"
+contrastive_pretraining_local_step="step001000"
+
+# Dust / wall libraries extracted by scripts_on_cluster/add_dust/extract_dust.run
+# and extract_walls.run. Dust and walls are composited onto each full-frame
+# image on the fly inside the training data loader (no dusty atomic batches on
+# disk), each at its own measured presence probability, with fresh randomness
+# every epoch. Only the training set is dusted; validation stays clean. Omit the
+# wall-library/wall-statistics flags below to add dust only.
+dust_dir="/work/upramdya/stimpfli/poseforge/dust"
+
+echo "Training starting at $(date)"
+
+python -u $training_cli_path \
+    --n-epochs 30 \
+    --model-weights-config.feature-extractor-weights \
+        "${feature_extractor_basedir}/checkpoints/checkpoint_${contrastive_pretraining_epoch}_${contrastive_pretraining_local_step}.feature_extractor.pth" \
+    --training-data-config.train-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+	"$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 32 \
+    --training-data-config.val-batch-size 32 \
+    --training-data-config.num-workers 8 \
+    --training-data-config.dust-augmentation-config.enabled \
+    --training-data-config.dust-augmentation-config.dust-library-path \
+        "$dust_dir/dust_library.npz" \
+    --training-data-config.dust-augmentation-config.dust-statistics-path \
+        "$dust_dir/dust_statistics.json" \
+    --training-data-config.dust-augmentation-config.wall-library-path \
+        "$dust_dir/wall_library.npz" \
+    --training-data-config.dust-augmentation-config.wall-statistics-path \
+        "$dust_dir/wall_statistics.json" \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 1000 \
+    --training-artifacts-config.validation-interval 1000 \
+    --training-artifacts-config.n-batches-per-validation 150 \
+
+echo "Training ends at $(date)"

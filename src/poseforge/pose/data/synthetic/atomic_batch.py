@@ -3,6 +3,7 @@ import numpy as np
 import h5py
 import logging
 import random
+import time
 import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from pathlib import Path
@@ -41,6 +42,7 @@ class AtomicBatchDataset(Dataset):
         crop_size: tuple[int, int] | None = None,
         crop_border_exclude: int = 0,
         crop_mode: str = "random",
+        dust_augmentation_config=None,
     ):
         # Find all .h5 and .mp4 files in the provided directories
         all_h5_files = set()
@@ -107,6 +109,30 @@ class AtomicBatchDataset(Dataset):
             self.label_keys.append("body_seg_maps")
         if load_prev_body_segment_maps:
             self.label_keys.append("body_seg_maps_prev")
+
+        # Optional live dust / wall augmentation, applied to the full-frame
+        # frames inside the worker before any crop (so dust lands at the native
+        # imaging scale the primitives were extracted at). Built here, once per
+        # process, so the loaded libraries are shared copy-on-write across forked
+        # DataLoader workers. The cv2-backed dust package is imported lazily so a
+        # training that does not use dust never pulls it in. Only ever attached to
+        # the training dataset — validation is left clean and deterministic.
+        self.dust_augmentor = None
+        if (
+            dust_augmentation_config is not None
+            and dust_augmentation_config.enabled
+        ):
+            from poseforge.dust.augmentation import DustFrameAugmentor
+
+            self.dust_augmentor = DustFrameAugmentor.from_config(
+                dust_augmentation_config
+            )
+            logging.info(
+                "Live dust augmentation enabled: %d dust primitives, %d wall "
+                "primitives loaded.",
+                len(self.dust_augmentor.dust_primitives),
+                len(self.dust_augmentor.walls),
+            )
 
         # Indices of atomic batches that turned out to be unreadable (e.g.
         # truncated .mp4 or zero-byte .h5 from an interrupted extraction).
@@ -262,6 +288,26 @@ with the same target size from the start.
                 )
                 sim_data = dict(sim_data)
                 sim_data["body_seg_maps"] = body_seg_maps
+
+        # Apply live dust / wall augmentation on the full-frame grayscale frames,
+        # before any crop. The atomic-batch videos are grayscale replicated across
+        # channels (dark-field imaging), so we composite on one channel and write
+        # the dusted result back to all channels. Dust is a brightness-only imaging
+        # artifact: it never moves a keypoint or changes a segmentation label, so
+        # sim_data is left untouched. Fresh randomness is drawn per load, giving
+        # different dust every epoch.
+        if self.dust_augmentor is not None:
+            frames_np = frames.numpy()
+            n_variants = frames_np.shape[0]
+            n_channels = frames_np.shape[2]
+            for variant_idx in range(n_variants):
+                grayscale_frames = frames_np[variant_idx, :, 0, :, :]
+                dusted_frames = self.dust_augmentor.augment_grayscale_stack(
+                    grayscale_frames
+                )
+                for channel_idx in range(n_channels):
+                    frames_np[variant_idx, :, channel_idx, :, :] = dusted_frames
+            frames = torch.from_numpy(frames_np)
 
         # Apply the aligned crop on the worker side so we never put a
         # full-resolution batch into the prefetch queue. The crop is
@@ -666,6 +712,7 @@ def init_atomic_dataset_and_dataloader(
     crop_size: tuple[int, int] | None = None,
     crop_border_exclude: int = 0,
     crop_mode: str = "random",
+    dust_augmentation_config=None,
 ):
     """
     Initializes an AtomicBatchDataset and a corresponding DataLoader for
@@ -700,6 +747,11 @@ def init_atomic_dataset_and_dataloader(
             batch. Defaults to True.
         prefetch_factor (int | None, optional): Number of samples to load
             in advance by each worker. If None, uses PyTorch default.
+        dust_augmentation_config (DustAugmentationConfig | None, optional):
+            When set and ``enabled``, dust (and optionally walls) are
+            composited onto each full-frame image inside the worker as a
+            live augmentation. Pass it only to the training loader; leave
+            the validation loader clean. Defaults to None (no dust).
 
     Returns:
         dataset (AtomicBatchDataset):
@@ -721,6 +773,7 @@ def init_atomic_dataset_and_dataloader(
         crop_size=crop_size,
         crop_border_exclude=crop_border_exclude,
         crop_mode=crop_mode,
+        dust_augmentation_config=dust_augmentation_config,
     )
 
     # Check if batch size is valid
