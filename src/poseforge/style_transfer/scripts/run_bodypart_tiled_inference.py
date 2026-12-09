@@ -5,11 +5,13 @@ the model that owns its segmentation label (legs split by segment; background ->
 the tibia-tarsus model), blends across boundaries, and writes the composited
 video. See :mod:`poseforge.style_transfer.bodypart_tiled_inference`.
 
-The segmentation label map per frame is recovered from the color-coded
-``processed_nmf_sim_segment_id.mp4`` by inverting the fixed-seed palette (the same
-inversion ``extract_bodypart_masks_from_segmentation.py`` uses), so no extra
-input is needed beyond the render and the segment-id video that already sit in
-each subsegment directory.
+The segmentation label map per frame is read LOSSLESSLY from the simulation h5
+(``processed_simulation_data.h5`` -> ``postprocessed/segmentation_labels``,
+frame-aligned to the render) -- the same source the bodyseg training loader uses.
+It is NOT recovered from the lossy ``processed_nmf_sim_segment_id.mp4``: inverting
+that H.264 video against the random palette snaps compression-drifted pixels to
+unrelated labels, sprinkling the masks with noise specks (hundreds of stray
+components per part) that have no counterpart in the real labels.
 
 Example:
 
@@ -48,12 +50,12 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+import h5py
 import numpy as np
 import tyro
 from pvio.io import read_frames_from_video, write_frames_to_video
 from tqdm import trange
 
-from poseforge.neuromechfly.geometry_buffers import build_label_palette
 from poseforge.style_transfer import (
     get_inference_pipeline,
     parse_hyperparameters_from_checkpoint_path,
@@ -61,6 +63,7 @@ from poseforge.style_transfer import (
 from poseforge.style_transfer.bodypart_tiled_inference import (
     MODEL_ORDER,
     composite_bodypart_frame_tiled,
+    labels_by_model_for_suffixes,
     resolve_model_label_groups,
 )
 from poseforge.style_transfer.scripts.extract_dataset import (
@@ -104,13 +107,28 @@ class Config:
 
     # Grayscale render video filename (the generator input).
     render_filename: str = "processed_nmf_sim_render_grayscale.mp4"
-    # Color-coded segmentation video filename (routing source).
-    segment_id_filename: str = "processed_nmf_sim_segment_id.mp4"
-    # Palette seed the segment-id video was colorized with (simulate.py default 0).
-    palette_seed: int = 0
+    # Simulation h5 holding the LOSSLESS integer segmentation labels (the routing
+    # source: postprocessed/segmentation_labels, frame-aligned to the render). Read
+    # directly instead of inverting the lossy segment-id video, which is the same
+    # source the bodyseg training loader uses, so the masks carry no compression
+    # noise.
+    labels_h5_filename: str = "processed_simulation_data.h5"
 
     # Cross-model boundary feather (Gaussian sigma, px).
     feather_px: float = 12.0
+    # Non-leg priority. Each body part's region is the convex hull of its mask,
+    # dilated by body_dilation_px; the overlapping regions are painted central-first
+    # (thorax > abdomen > head > wings): a leg within a part's region becomes that
+    # part, a leg outside every region stays a leg, and the wing-root triangles go to
+    # thorax/abdomen (wings least central). Set body_priority=False for pure routing.
+    body_priority: bool = True
+    body_dilation_px: float = 3.0
+    # Wider dilation (px) for the thin head segments in thin_segment_suffixes
+    # (pedicel / arista); excluded from the head hull and given their own region.
+    thin_segment_dilation_px: float = 10.0
+    # Segment-name suffixes that get the wider thin-segment margin (routed to their
+    # owning model; pedicel / arista -> head).
+    thin_segment_suffixes: tuple[str, ...] = ("_pedicel", "_arista")
     # Within-tile overlap blend window.
     weight_type: str = "cosine"
     # Tiles per generator forward pass.
@@ -123,26 +141,17 @@ class Config:
     device: str = "cuda"
 
 
-# Highest canonical label; the palette must span 0..max for nearest-color
-# inversion to recover every id.
-_MAX_LABEL = max(CANONICAL_SEGMENTATION_LABELS.values())
+def _read_segmentation_labels(h5_path: Path, num_frames: int) -> np.ndarray:
+    """Read the lossless ``(num_frames, H, W)`` integer label maps from the h5.
 
-
-def _labels_from_rgb(seg_rgb: np.ndarray, palette: np.ndarray) -> np.ndarray:
-    """Nearest-palette-color label per pixel (HxW int), robust to h264 drift."""
-    pixels = seg_rgb[..., :3].astype(np.int32)
-    best_label = np.zeros(pixels.shape[:2], dtype=np.int32)
-    best_distance: np.ndarray | None = None
-    for label in range(palette.shape[0]):
-        diff = pixels - palette[label].astype(np.int32)
-        distance = np.einsum("ijk,ijk->ij", diff, diff)
-        if best_distance is None:
-            best_distance = distance
-        else:
-            closer = distance < best_distance
-            best_label[closer] = label
-            best_distance = np.where(closer, distance, best_distance)
-    return best_label
+    The labels live at ``postprocessed/segmentation_labels``, frame-aligned to the
+    render; this is the exact source the bodyseg training loader
+    (``pose/data/synthetic/sim_data_seq.py``) reads, so no lossy segment-id-video
+    inversion is involved.
+    """
+    with h5py.File(h5_path, "r") as handle:
+        dataset = handle["postprocessed"]["segmentation_labels"]
+        return np.asarray(dataset[:num_frames]).astype(np.int32)
 
 
 def _normalize_variants(models_json_path: Path) -> list[dict[str, str]]:
@@ -228,26 +237,23 @@ def _composite_clip(
     simulation_dir: Path,
     config: Config,
     model_label_groups: dict,
-    palette: np.ndarray,
+    thin_segment_labels_by_model: dict | None,
 ) -> tuple[list[np.ndarray], float]:
     """Composite one subsegment with already-loaded pipelines. Memory-safe:
     reads only this clip's frames (pre-strided clips are tiny)."""
     render_frames, fps = read_frames_from_video(
         simulation_dir / config.render_filename
     )
-    segment_frames, _ = read_frames_from_video(
-        simulation_dir / config.segment_id_filename
-    )
-    num_frames = min(len(render_frames), len(segment_frames))
-    if len(render_frames) != len(segment_frames):
+    h5_path = simulation_dir / config.labels_h5_filename
+    with h5py.File(h5_path, "r") as handle:
+        n_label_frames = handle["postprocessed"]["segmentation_labels"].shape[0]
+    num_frames = min(len(render_frames), n_label_frames)
+    if len(render_frames) != n_label_frames:
         logging.warning(
-            "Render has %d frames, segment-id has %d; capping to %d.",
-            len(render_frames), len(segment_frames), num_frames,
+            "Render has %d frames, h5 labels have %d; capping to %d.",
+            len(render_frames), n_label_frames, num_frames,
         )
-    label_maps = [
-        _labels_from_rgb(np.asarray(segment_frames[i]), palette)
-        for i in range(num_frames)
-    ]
+    label_maps = _read_segmentation_labels(h5_path, num_frames)
     tile_size = pipelines[MODEL_ORDER[0]].image_side_length
     stride = tile_size // 2
     # Reset the seam RNG per clip so seam phases are reproducible.
@@ -269,6 +275,10 @@ def _composite_clip(
                 weight_type=config.weight_type,
                 feather_px=config.feather_px,
                 restrict_to_region=config.restrict_to_region,
+                body_priority=config.body_priority,
+                body_dilation_px=config.body_dilation_px,
+                thin_segment_labels_by_model=thin_segment_labels_by_model,
+                thin_segment_dilation_px=config.thin_segment_dilation_px,
                 y_phase=y_phase,
                 x_phase=x_phase,
             )
@@ -315,22 +325,34 @@ def main(config: Config) -> None:
     print(f"{len(variants)} variant combination(s); compositing {len(selected)}.")
 
     model_label_groups = resolve_model_label_groups(CANONICAL_SEGMENTATION_LABELS)
-    palette = build_label_palette(_MAX_LABEL + 1, seed=config.palette_seed)
+    if config.body_priority:
+        thin_segment_labels = labels_by_model_for_suffixes(
+            CANONICAL_SEGMENTATION_LABELS, config.thin_segment_suffixes
+        )
+        print(
+            f"body priority on: dilation {config.body_dilation_px}px, "
+            f"thin {config.thin_segment_suffixes} dilation "
+            f"{config.thin_segment_dilation_px}px {thin_segment_labels}"
+        )
+    else:
+        thin_segment_labels = None
+        print("body priority off: pure per-pixel routing.")
 
     import torch  # local: keep routing importable without the GPU stack.
 
     if not tree_mode:
-        for required in (config.render_filename, config.segment_id_filename):
+        for required in (config.render_filename, config.labels_h5_filename):
             if not (config.simulation_dir / required).is_file():
                 raise FileNotFoundError(
-                    f"Missing input video: {config.simulation_dir / required}"
+                    f"Missing input: {config.simulation_dir / required}"
                 )
         config.output_path.parent.mkdir(parents=True, exist_ok=True)
         for variant_index, checkpoint_by_model in selected:
             print(f"=== variant {variant_index} ===")
             pipelines = _load_pipelines(checkpoint_by_model, config.device)
             frames, fps = _composite_clip(
-                pipelines, config.simulation_dir, config, model_label_groups, palette
+                pipelines, config.simulation_dir, config, model_label_groups,
+                thin_segment_labels,
             )
             out_path = _variant_output_path(
                 config.output_path, variant_index, len(variants)
@@ -369,7 +391,8 @@ def main(config: Config) -> None:
                 print(f"  skip (exists): {out_path}")
                 continue
             frames, fps = _composite_clip(
-                pipelines, subsegment_dir, config, model_label_groups, palette
+                pipelines, subsegment_dir, config, model_label_groups,
+                thin_segment_labels,
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             write_frames_to_video(out_path, frames, fps=fps)

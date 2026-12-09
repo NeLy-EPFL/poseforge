@@ -14,6 +14,16 @@ At inference the input is a synthetic NeuroMechFly render, so the segmentation i
   ``legs_femurtibia``; tarsus1-5 -> ``legs_tibiatarsus``;
 * **background** (and ground plane) -> ``legs_tibiatarsus``.
 
+On top of that hard routing (:func:`apply_body_priority_routing`) the non-leg
+models are given priority: each part's region is the convex hull of its mask,
+dilated by a small margin (wings reduced to their largest component before hulling;
+the head's thin antennae excluded from the hull and given their own wider margin).
+The overlapping regions are painted central-first (thorax > abdomen >
+head > wings). A leg (or background) within a part's region becomes that part; a leg
+outside every region stays a leg; and because wings are least central, the wing-root
+triangles between thorax and abdomen -- which the wing model never saw -- go to the
+thorax and abdomen.
+
 Cost. The compositing itself is negligible numpy. The GPU cost is the number of
 model x tile forward passes. In the default mask-aware mode each model only runs
 on the tiles overlapping its (dilated) ownership region; the background model
@@ -55,6 +65,15 @@ BACKGROUND_MODEL: str = "legs_tibiatarsus"
 
 _NON_FLY_GEOM_NAMES = frozenset({"Background", "ground_plane"})
 
+# The non-leg ("body") models. Inside their body region they win over the leg
+# and background models (:func:`apply_body_priority_routing`).
+BODY_MODELS: tuple[str, ...] = ("head", "thorax", "abdomen", "wings")
+
+# Order used to resolve an overlap when two body regions both claim the same
+# leg/background pixel: central mass first, so a leg crossing both thorax and
+# abdomen hulls is stylized as thorax.
+BODY_REGION_PRIORITY: tuple[str, ...] = ("thorax", "abdomen", "head", "wings")
+
 
 def _model_of_geom(geom_name: str) -> str:
     """Return the per-body-part MODEL that should stylize one segmentation geom.
@@ -85,6 +104,23 @@ def _model_of_geom(geom_name: str) -> str:
         f"Segmentation geom {geom_name!r} is not routed to any body-part model; "
         "extend _model_of_geom() to cover it."
     )
+
+
+def labels_by_model_for_suffixes(
+    name_to_label: dict[str, int], suffixes: tuple[str, ...]
+) -> dict[str, list[int]]:
+    """Group segmentation labels whose geom base name ends with one of ``suffixes``.
+
+    Used to single out specific thin segments (the head's ``_pedicel`` and
+    ``_arista``) and route them to their owning model via :func:`_model_of_geom`
+    (both -> ``head``). Returns ``{model: sorted label ids}``.
+    """
+    grouped: dict[str, list[int]] = {}
+    for name, label in name_to_label.items():
+        base = name.split("/", 1)[1] if "/" in name else name
+        if base.endswith(suffixes):
+            grouped.setdefault(_model_of_geom(name), []).append(int(label))
+    return {model: sorted(labels) for model, labels in grouped.items()}
 
 
 def resolve_model_label_groups(
@@ -154,6 +190,158 @@ def build_soft_weight_maps(
     # pixel owned by no model, which cannot happen) fall back to uniform.
     total = np.where(total > 1e-8, total, 1.0)
     return weights / total
+
+
+def _dilate_mask(mask: np.ndarray, radius_px: float) -> np.ndarray:
+    """Dilate a boolean mask by an elliptical element of ``radius_px`` (<=0: no-op)."""
+    import cv2
+
+    if radius_px <= 0:
+        return mask
+    radius = int(np.ceil(radius_px))
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * radius + 1, 2 * radius + 1)
+    )
+    return cv2.dilate(mask.astype(np.uint8), kernel).astype(bool)
+
+
+def _largest_component(mask: np.ndarray) -> np.ndarray:
+    """Keep only the largest connected component of a boolean mask."""
+    import cv2
+
+    if not mask.any():
+        return mask
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(
+        mask.astype(np.uint8), connectivity=8
+    )
+    biggest = int(np.argmax(stats[1:, cv2.CC_STAT_AREA])) + 1
+    return labels == biggest
+
+
+def _filled_convex_hull(mask: np.ndarray) -> np.ndarray:
+    """Solid (filled) convex hull of a boolean mask; empty mask -> empty hull."""
+    import cv2
+
+    ys, xs = np.nonzero(mask)
+    if ys.size == 0:
+        return np.zeros(mask.shape, dtype=bool)
+    points = np.column_stack([xs, ys]).astype(np.int32)
+    hull = cv2.convexHull(points)
+    filled = np.zeros(mask.shape, dtype=np.uint8)
+    cv2.fillConvexPoly(filled, hull, 1)
+    return filled.astype(bool)
+
+
+def body_part_regions(
+    routing_index: np.ndarray,
+    label_map: np.ndarray,
+    *,
+    body_dilation_px: float = 3.0,
+    thin_segment_labels_by_model: dict[str, list[int]] | None = None,
+    thin_segment_dilation_px: float = 10.0,
+) -> dict[str, np.ndarray]:
+    """Per-body-part region: convex hull of the part, then dilated by a margin.
+
+    For each non-leg part the region is the filled convex hull of its mask, dilated
+    by ``body_dilation_px``. Two refinements:
+
+    * **Wings** are reduced to their largest connected component before hulling, so
+      the gap between the two blades and the thin wing-root slivers do not drag the
+      hull across the thorax/abdomen.
+    * The head's thin pedicel/arista segments (``thin_segment_labels_by_model``) are
+      excluded from the head's hull -- otherwise the antennae stretch it into a large
+      diamond -- and instead get their own region: their mask dilated by
+      ``thin_segment_dilation_px``, unioned in.
+
+    Returned keyed by body model; a part with no pixels this frame is absent. The
+    regions overlap; :func:`apply_body_priority_routing` resolves overlaps by
+    centrality.
+    """
+    model_index = {model: index for index, model in enumerate(MODEL_ORDER)}
+
+    # Thin appendage pixels are kept out of every hull (handled separately below).
+    thin_pixels = np.zeros(label_map.shape, dtype=bool)
+    if thin_segment_labels_by_model:
+        all_thin = [
+            label for labels in thin_segment_labels_by_model.values() for label in labels
+        ]
+        if all_thin:
+            thin_pixels = np.isin(label_map, all_thin)
+
+    regions: dict[str, np.ndarray] = {}
+    for model in BODY_MODELS:
+        part_mask = routing_index == model_index[model]
+        if not part_mask.any():
+            continue
+        if model == "wings":
+            biggest = _largest_component(part_mask)
+            hull_source = biggest if biggest.any() else part_mask
+        else:
+            hull_source = part_mask & ~thin_pixels
+            if not hull_source.any():
+                hull_source = part_mask
+        regions[model] = _dilate_mask(
+            _filled_convex_hull(hull_source), body_dilation_px
+        )
+
+    if thin_segment_labels_by_model:
+        for model, labels in thin_segment_labels_by_model.items():
+            if not labels:
+                continue
+            thin_mask = np.isin(label_map, labels)
+            if not thin_mask.any():
+                continue
+            thin_region = _dilate_mask(thin_mask, thin_segment_dilation_px)
+            regions[model] = (
+                thin_region if model not in regions else regions[model] | thin_region
+            )
+    return regions
+
+
+def apply_body_priority_routing(
+    routing_index: np.ndarray,
+    label_map: np.ndarray,
+    *,
+    body_dilation_px: float = 3.0,
+    thin_segment_labels_by_model: dict[str, list[int]] | None = None,
+    thin_segment_dilation_px: float = 10.0,
+) -> np.ndarray:
+    """Give the non-leg models priority by their dilated convex hull, central-first.
+
+    Each non-leg part's region is the convex hull of its mask, dilated by
+    ``body_dilation_px`` (:func:`body_part_regions`) -- wings reduced to their
+    largest component first, the head's antennae excluded from the hull but given
+    their own ``thin_segment_dilation_px`` region. The overlapping regions are
+    painted in centrality order
+    (:data:`BODY_REGION_PRIORITY` = thorax > abdomen > head > wings), each part
+    claiming every pixel in its region not already claimed by a more central part.
+
+    Consequences: a leg (or background) within a part's region becomes that part,
+    while a leg outside every region stays a leg; and because wings are the least
+    central, the wing-root triangles between the thorax and abdomen -- which the wing
+    model never saw -- are taken over by the thorax and abdomen. Returns a new
+    routing-index map.
+    """
+    model_index = {model: index for index, model in enumerate(MODEL_ORDER)}
+    routing = routing_index.copy()
+
+    regions = body_part_regions(
+        routing,
+        label_map,
+        body_dilation_px=body_dilation_px,
+        thin_segment_labels_by_model=thin_segment_labels_by_model,
+        thin_segment_dilation_px=thin_segment_dilation_px,
+    )
+
+    claimed = np.zeros(routing.shape, dtype=bool)
+    for model in BODY_REGION_PRIORITY:
+        region = regions.get(model)
+        if region is None:
+            continue
+        take = region & ~claimed
+        routing[take] = model_index[model]
+        claimed |= take
+    return routing
 
 
 def _stylize_on_specs(
@@ -238,6 +426,11 @@ def composite_bodypart_frame_tiled(
     weight_type: str = "cosine",
     feather_px: float = 12.0,
     restrict_to_region: bool = True,
+    body_priority: bool = True,
+    body_dilation_px: float = 10.0,
+    wings_opening_px: float = 20.0,
+    thin_segment_labels_by_model: dict[str, list[int]] | None = None,
+    thin_segment_dilation_px: float = 20.0,
     y_phase: int = 0,
     x_phase: int = 0,
 ) -> np.ndarray:
@@ -256,6 +449,15 @@ def composite_bodypart_frame_tiled(
         restrict_to_region: If True (default, ~2x cost), each model runs only on
             tiles overlapping its dilated region. If False (~6x), every model runs
             over the whole frame -- a correctness reference.
+        body_priority: If True (default), the non-leg models take priority by
+            dilating each body mask central-first
+            (:func:`apply_body_priority_routing`); if False, pure per-pixel routing.
+        body_dilation_px: Margin the per-part convex hull is dilated by, in px
+            (default 3).
+        thin_segment_labels_by_model: Optional thin segments (the head's
+            pedicel/arista labels) that dilate by ``thin_segment_dilation_px``
+            instead; see :func:`apply_body_priority_routing`.
+        thin_segment_dilation_px: Dilation for those thin segments (default 20).
         y_phase, x_phase: Tile-grid phase shifts (for seam randomization).
 
     Returns:
@@ -289,6 +491,15 @@ def composite_bodypart_frame_tiled(
     tile_weight_map = _make_tile_weight_map(tile_size, tile_size, weight_type)
 
     routing = routing_index_map(label_map, model_label_groups)
+    if body_priority:
+        routing = apply_body_priority_routing(
+            routing,
+            label_map,
+            body_dilation_px=body_dilation_px,
+            wings_opening_px=wings_opening_px,
+            thin_segment_labels_by_model=thin_segment_labels_by_model,
+            thin_segment_dilation_px=thin_segment_dilation_px,
+        )
     soft_weights = build_soft_weight_maps(routing, feather_px)
 
     # Dilate each model's support so its tiles also cover the feather band where
