@@ -427,10 +427,9 @@ def composite_bodypart_frame_tiled(
     feather_px: float = 12.0,
     restrict_to_region: bool = True,
     body_priority: bool = True,
-    body_dilation_px: float = 10.0,
-    wings_opening_px: float = 20.0,
+    body_dilation_px: float = 3.0,
     thin_segment_labels_by_model: dict[str, list[int]] | None = None,
-    thin_segment_dilation_px: float = 20.0,
+    thin_segment_dilation_px: float = 10.0,
     y_phase: int = 0,
     x_phase: int = 0,
 ) -> np.ndarray:
@@ -496,7 +495,6 @@ def composite_bodypart_frame_tiled(
             routing,
             label_map,
             body_dilation_px=body_dilation_px,
-            wings_opening_px=wings_opening_px,
             thin_segment_labels_by_model=thin_segment_labels_by_model,
             thin_segment_dilation_px=thin_segment_dilation_px,
         )
