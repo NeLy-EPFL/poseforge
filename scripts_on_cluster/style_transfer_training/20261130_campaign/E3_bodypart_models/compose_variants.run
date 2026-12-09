@@ -1,0 +1,67 @@
+#!/bin/bash -l
+
+# Composite per-body-part tiled style transfer for the variants chosen in the
+# interactive Pareto viewer.
+#
+# Give it the viewer's exported selection (SELECTION_JSON: each part -> a list of
+# its chosen checkpoints) and one simulation subsegment. It routes every pixel to
+# its body part's generator, blends across boundaries, and writes ONE composited
+# video per variant combination, index-aligned: variant k uses every part's k-th
+# checkpoint. Outputs land next to OUTPUT_PATH as <stem>_variant00.mp4, _variant01,
+# ... (no cross-part mixing).
+
+#SBATCH --job-name compose_bodypart_variants
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 8
+#SBATCH --mem 45GB
+#SBATCH --time 04:00:00
+#SBATCH --partition=l40s
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/E3_bodypart_models/outputs/%x_%j.out
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+cd "$HOME/poseforge"
+
+# >>> Fill these in <<<
+# The viewer's exported selection, saved to a file (Export selection -> paste into
+# a .json). Each part maps to its list of chosen checkpoints.
+SELECTION_JSON="$HOME/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/E3_bodypart_models/selected_variants.json"
+# One simulation subsegment directory (holds the render + segment-id videos).
+SIMULATION_DIR="$WORK/$USER/poseforge/.../BO_Gal4_fly5_trial005/segment_001/subsegment_000"
+# Base output path; the variant index is inserted before .mp4.
+OUTPUT_PATH="$WORK/$USER/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/composites/bodypart_tiled.mp4"
+# Grayscale render filename inside SIMULATION_DIR.
+RENDER_FILENAME="processed_nmf_sim_render_grayscale.mp4"
+# Composite only one variant (0-based) instead of all; leave empty for all.
+VARIANT_INDEX=""
+
+mkdir -p "$(dirname "$OUTPUT_PATH")" \
+    "/home/$USER/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/E3_bodypart_models/outputs"
+
+echo "Compositing variants from $SELECTION_JSON"
+echo "  clip: $SIMULATION_DIR"
+echo "  output base: $OUTPUT_PATH"
+
+VARIANT_ARG=()
+if [ -n "$VARIANT_INDEX" ]; then VARIANT_ARG=(--variant-index "$VARIANT_INDEX"); fi
+
+python -u -m poseforge.style_transfer.scripts.run_bodypart_tiled_inference \
+    --model-checkpoints-json "$SELECTION_JSON" \
+    --simulation-dir "$SIMULATION_DIR" \
+    --output-path "$OUTPUT_PATH" \
+    --render-filename "$RENDER_FILENAME" \
+    --feather-px 12 --weight-type cosine \
+    --restrict-to-region --randomize-seams \
+    --device cuda \
+    "${VARIANT_ARG[@]}"
+
+echo "Done at $(date). Composites in $(dirname "$OUTPUT_PATH")"

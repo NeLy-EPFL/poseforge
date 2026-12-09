@@ -20,10 +20,24 @@ Example:
         --render-filename processed_nmf_sim_render_grayscale.mp4 \
         --feather-px 12 --weight-type cosine
 
-``--model-checkpoints-json`` maps each model key to a generator checkpoint, e.g.
+``--model-checkpoints-json`` accepts two forms:
 
-    {"head": "/work/.../123_net_G.pth", "thorax": "...", "abdomen": "...",
-     "wings": "...", "legs_femurtibia": "...", "legs_tibiatarsus": "..."}
+  * one checkpoint per part (a single composite):
+
+        {"head": "/work/.../123_net_G.pth", "thorax": "...", ...}
+
+  * several checkpoints per part -- the interactive viewer's exported selection
+    (``build_bodypart_selection_viewer.py`` -> Export). Each part maps to a LIST
+    (of paths, or of ``{"checkpoint_path": ...}`` objects). Variants are combined
+    INDEX-ALIGNED: variant k composites every part's k-th checkpoint, so you get
+    one video per combination (no cross-part mixing), written as
+    ``<output>_variant00.mp4``, ``_variant01.mp4``, ...:
+
+        {"head": [{"checkpoint_path": ".../85_net_G.pth"}, ...4 entries...],
+         "thorax": [...], ...}
+
+    The lists must be the same length (the viewer exports equal-length picks);
+    if they differ, the shortest count of index-aligned combinations is used.
 """
 
 from __future__ import annotations
@@ -57,12 +71,16 @@ from poseforge.style_transfer.scripts.extract_dataset import (
 class Config:
     """Command-line configuration for mask-aware per-part tiled inference."""
 
-    # JSON mapping each model key in MODEL_ORDER to a generator checkpoint path.
+    # JSON mapping each model key in MODEL_ORDER to a checkpoint, or to a LIST of
+    # checkpoints (the viewer's exported selection) -> one video per variant.
     model_checkpoints_json: Path
     # Subsegment directory holding the render and segment-id videos.
     simulation_dir: Path
-    # Where the composited video is written.
+    # Where the composited video is written. With several variants, the variant
+    # index is inserted before the suffix (<stem>_variant00.mp4, _variant01, ...).
     output_path: Path
+    # Composite only this variant index (for parallelizing across jobs); None = all.
+    variant_index: int | None = None
 
     # Grayscale render video filename (the generator input).
     render_filename: str = "processed_nmf_sim_render_grayscale.mp4"
@@ -107,18 +125,71 @@ def _labels_from_rgb(seg_rgb: np.ndarray, palette: np.ndarray) -> np.ndarray:
     return best_label
 
 
-def _load_pipelines(config: Config) -> dict:
-    """Load one InferencePipeline per model key from the checkpoint JSON."""
-    with open(config.model_checkpoints_json) as handle:
-        checkpoint_by_model = json.load(handle)
+def _normalize_variants(models_json_path: Path) -> list[dict[str, str]]:
+    """Read the checkpoints JSON into index-aligned variant combinations.
 
-    missing = [model for model in MODEL_ORDER if model not in checkpoint_by_model]
+    Each entry of the returned list maps every ``MODEL_ORDER`` key to one
+    checkpoint path. A part mapping to a single path yields one variant; parts
+    mapping to lists are combined index-aligned (variant k uses each part's k-th
+    checkpoint). Lists of differing length are truncated to the shortest.
+    """
+    with open(models_json_path) as handle:
+        raw = json.load(handle)
+
+    missing = [model for model in MODEL_ORDER if model not in raw]
     if missing:
         raise ValueError(
             f"model_checkpoints_json is missing models {missing}; it must map "
             f"every key in {MODEL_ORDER}."
         )
 
+    paths_by_model: dict[str, list[str]] = {}
+    for model in MODEL_ORDER:
+        value = raw[model]
+        if isinstance(value, str):
+            paths_by_model[model] = [value]
+        elif isinstance(value, list):
+            paths: list[str] = []
+            for item in value:
+                if isinstance(item, str):
+                    paths.append(item)
+                elif isinstance(item, dict) and "checkpoint_path" in item:
+                    paths.append(item["checkpoint_path"])
+                else:
+                    raise ValueError(
+                        f"Unrecognized checkpoint entry for {model!r}: {item!r}"
+                    )
+            if not paths:
+                raise ValueError(f"No checkpoints listed for model {model!r}.")
+            paths_by_model[model] = paths
+        else:
+            raise ValueError(
+                f"model {model!r} must map to a path string or a list, "
+                f"got {type(value).__name__}."
+            )
+
+    counts = {model: len(paths_by_model[model]) for model in MODEL_ORDER}
+    num_variants = min(counts.values())
+    if len(set(counts.values())) > 1:
+        logging.warning(
+            "Parts have different numbers of checkpoints %s; using %d "
+            "index-aligned combination(s).", counts, num_variants
+        )
+    return [
+        {model: paths_by_model[model][k] for model in MODEL_ORDER}
+        for k in range(num_variants)
+    ]
+
+
+def _variant_output_path(base: Path, index: int, total: int) -> Path:
+    """``out.mp4`` for a single variant; ``out_variant0N.mp4`` when there are many."""
+    if total <= 1:
+        return base
+    return base.with_name(f"{base.stem}_variant{index:02d}{base.suffix}")
+
+
+def _load_pipelines(checkpoint_by_model: dict[str, str], device: str) -> dict:
+    """Load one InferencePipeline per model key for a single variant."""
     pipelines: dict = {}
     for model in MODEL_ORDER:
         checkpoint_path = Path(checkpoint_by_model[model]).expanduser()
@@ -126,7 +197,7 @@ def _load_pipelines(config: Config) -> dict:
         params.setdefault("preprocess_opt", {})
         params["preprocess_opt"]["preprocess"] = ""
         pipelines[model] = get_inference_pipeline(
-            checkpoint_path, params, device=config.device
+            checkpoint_path, params, device=device
         )
         print(f"  loaded {model}: {checkpoint_path}")
     return pipelines
@@ -139,8 +210,18 @@ def main(config: Config) -> None:
         if not required.is_file():
             raise FileNotFoundError(f"Missing input video: {required}")
 
-    print("Loading per-body-part generators...")
-    pipelines = _load_pipelines(config)
+    variants = _normalize_variants(config.model_checkpoints_json)
+    if config.variant_index is not None:
+        if not 0 <= config.variant_index < len(variants):
+            raise ValueError(
+                f"variant_index {config.variant_index} out of range "
+                f"(0..{len(variants) - 1})."
+            )
+        selected = [(config.variant_index, variants[config.variant_index])]
+    else:
+        selected = list(enumerate(variants))
+    print(f"{len(variants)} variant combination(s); compositing {len(selected)}.")
+
     model_label_groups = resolve_model_label_groups(CANONICAL_SEGMENTATION_LABELS)
     palette = build_label_palette(_MAX_LABEL + 1, seed=config.palette_seed)
 
@@ -155,39 +236,56 @@ def main(config: Config) -> None:
             num_frames,
         )
 
-    tile_size = pipelines[MODEL_ORDER[0]].image_side_length
-    stride = tile_size // 2
-    rng = np.random.RandomState(config.seed) if config.randomize_seams else None
+    # Label maps are variant-independent -- recover them once.
+    print("Recovering segmentation label maps...")
+    label_maps = [
+        _labels_from_rgb(np.asarray(segment_frames[frame_index]), palette)
+        for frame_index in range(num_frames)
+    ]
 
-    output_frames: list[np.ndarray] = []
-    for frame_index in trange(num_frames):
-        if rng is not None:
-            y_phase = int(rng.randint(0, stride))
-            x_phase = int(rng.randint(0, stride))
-        else:
-            y_phase = x_phase = 0
-
-        label_map = _labels_from_rgb(
-            np.asarray(segment_frames[frame_index]), palette
-        )
-        output_frames.append(
-            composite_bodypart_frame_tiled(
-                pipelines_by_model=pipelines,
-                frame=render_frames[frame_index],
-                label_map=label_map,
-                model_label_groups=model_label_groups,
-                patch_batch_size=config.patch_batch_size,
-                weight_type=config.weight_type,
-                feather_px=config.feather_px,
-                restrict_to_region=config.restrict_to_region,
-                y_phase=y_phase,
-                x_phase=x_phase,
-            )
-        )
+    import torch  # local: keep routing importable without the GPU stack.
 
     config.output_path.parent.mkdir(parents=True, exist_ok=True)
-    write_frames_to_video(config.output_path, output_frames, fps=fps)
-    print(f"Wrote {len(output_frames)} frames to {config.output_path}")
+    for variant_index, checkpoint_by_model in selected:
+        print(f"=== variant {variant_index} ===")
+        pipelines = _load_pipelines(checkpoint_by_model, config.device)
+        tile_size = pipelines[MODEL_ORDER[0]].image_side_length
+        stride = tile_size // 2
+        # Reset the seam RNG per variant so phases match across variants.
+        rng = np.random.RandomState(config.seed) if config.randomize_seams else None
+
+        output_frames: list[np.ndarray] = []
+        for frame_index in trange(num_frames):
+            if rng is not None:
+                y_phase = int(rng.randint(0, stride))
+                x_phase = int(rng.randint(0, stride))
+            else:
+                y_phase = x_phase = 0
+            output_frames.append(
+                composite_bodypart_frame_tiled(
+                    pipelines_by_model=pipelines,
+                    frame=render_frames[frame_index],
+                    label_map=label_maps[frame_index],
+                    model_label_groups=model_label_groups,
+                    patch_batch_size=config.patch_batch_size,
+                    weight_type=config.weight_type,
+                    feather_px=config.feather_px,
+                    restrict_to_region=config.restrict_to_region,
+                    y_phase=y_phase,
+                    x_phase=x_phase,
+                )
+            )
+
+        out_path = _variant_output_path(
+            config.output_path, variant_index, len(variants)
+        )
+        write_frames_to_video(out_path, output_frames, fps=fps)
+        print(f"Wrote {len(output_frames)} frames to {out_path}")
+
+        # Free this variant's generators before loading the next.
+        del pipelines
+        if config.device.startswith("cuda"):
+            torch.cuda.empty_cache()
 
 
 if __name__ == "__main__":
