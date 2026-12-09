@@ -1,0 +1,82 @@
+#!/bin/bash -l
+
+# Select the best checkpoint of each per-body-part style-transfer model.
+#
+# Scores every checkpoint of each E3 per-part model (head, thorax, abdomen,
+# wings, legs_femurtibia, legs_tibiatarsus) on the SAME small set of held-out
+# testA/testB part crops with two metrics:
+#   * silhouette IoU/Dice  -- stylized crop's dark-field silhouette vs the
+#     synthetic ground-truth silhouette (content; higher better). The dark-field
+#     extractor parameters were tuned on real domain-B frames + crops and are
+#     hardcoded as the defaults (TUNED_SILHOUETTE_DUST_PARAMS).
+#   * KID                  -- stylized crops vs real domain-B crops at the same
+#     image location (realism; lower better).
+# Writes comparison.csv, best_per_run.csv, per-part ranking charts and montages.
+#
+# TUNED FOR SPEED: it runs on as FEW eval crops as give a stable ranking and
+# subsamples checkpoints, so the whole sweep is minutes, not hours. The two knobs
+# to trade speed for resolution are NUM_CROPS and EPOCH_INTERVAL below. Because
+# every checkpoint is scored on the identical crops, even a noisy absolute KID
+# still ranks checkpoints fairly (the comparison is paired).
+
+#SBATCH --job-name select_bodypart_models
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 8
+#SBATCH --mem 45GB
+#SBATCH --time 02:00:00
+#SBATCH --partition=l40s
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/E3_bodypart_models/outputs/%x_%j.out
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+cd "$HOME/poseforge"
+
+CAMPAIGN_TAG="20261130_campaign/E3_bodypart_models"
+OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/${CAMPAIGN_TAG}"
+# Per-part run folders live here (<timestamp>_cut_bodypart_<part>/<run>/<e>_net_G.pth).
+CHECKPOINTS_BASEDIR="${OUTPUT_BASE}/checkpoints"
+# Same dataset the E3 models trained on (ships testA/testB + per-part masks; the
+# leg models additionally use annotations/testA_bodyparts.npz if present).
+DATASET_ROOT="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
+OUTPUT_DIR="${OUTPUT_BASE}/model_selection"
+
+# >>> Speed knobs <<<
+# Crops per part scored for EVERY checkpoint (the same set throughout). 24 gives
+# a stable silhouette mean and a usable paired KID; raise for a tighter KID.
+NUM_CROPS=24
+# Only score every Nth epoch (0 = every checkpoint). 10 keeps ~1 checkpoint per
+# 10 epochs -- enough to locate each run's best without loading all of them.
+EPOCH_INTERVAL=10
+# Held-out split to score on.
+SPLIT="test"
+
+mkdir -p "$OUTPUT_DIR" "$(dirname "$OUTPUT_DIR")" \
+    "/home/$USER/poseforge/scripts_on_cluster/style_transfer_training/${CAMPAIGN_TAG}/outputs"
+
+echo "Scoring checkpoints under $CHECKPOINTS_BASEDIR"
+echo "  dataset: $DATASET_ROOT  split: $SPLIT  crops/part: $NUM_CROPS  epoch_interval: $EPOCH_INTERVAL"
+echo "Selection starting at $(date)"
+
+python -u -m poseforge.style_transfer.scripts.select_bodypart_models \
+    --checkpoints-basedir "$CHECKPOINTS_BASEDIR" \
+    --dataset-root "$DATASET_ROOT" \
+    --output-dir "$OUTPUT_DIR" \
+    --split "$SPLIT" \
+    --num-crops "$NUM_CROPS" \
+    --epoch-interval "$EPOCH_INTERVAL" \
+    --kid-subset-size "$NUM_CROPS" \
+    --primary-metric combined \
+    --device cuda
+    # Offline node without cached Inception weights? add:
+    #   --inception-weights /path/to/inception_v3_google-0cc3c7bd.pth
+
+echo "Selection ends at $(date). Results in $OUTPUT_DIR"
