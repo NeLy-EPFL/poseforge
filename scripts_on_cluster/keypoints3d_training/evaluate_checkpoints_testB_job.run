@@ -1,0 +1,71 @@
+#!/bin/bash -l
+
+#SBATCH --job-name keypoints3d_eval_testB
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 02:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_training/eval_testB_%x.log
+
+# ============================================================================
+# Score every keypoint checkpoint against the small hand-labelled target-domain
+# set (real Spotlight frames from the multiprior testB split), to pick the
+# checkpoint/epoch that actually transfers to deployment data rather than the
+# one with the best synthetic-validation loss.
+#
+# Ground truth was produced locally with
+#   src/poseforge/pose/keypoint_labeller.py
+# and the labelled frames + .npz were bundled and copied to $labels_dir below
+# (see the scp command printed by the assistant). Only the ~10 labelled frames
+# need to be present.
+# ============================================================================
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+# ---- Target-domain label bundle (scp'd here from the laptop) ----
+# Must contain: testB_keypoint_labels.npz AND the labelled .jpg frames (flat).
+labels_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/testB_eval"
+labels_npz="${labels_dir}/testB_keypoint_labels.npz"
+image_dir="${labels_dir}"
+out_dir="${labels_dir}/results"
+
+# ---- Which checkpoints to score ("all runs' checkpoints") ----
+# Every epoch of every run under the keypoints3d output directory. Edit/extend
+# this glob to add other locations (e.g. the improve_kpt trials on
+# /mnt/upramdya_data/VAS/poseforge/improve_kpt/trial_*/checkpoints/*.model.pth).
+checkpoints_glob="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_*/checkpoints/*.model.pth"
+
+eval_cli_path="src/poseforge/pose/keypoints3d/scripts/evaluate_checkpoints_on_labels.py"
+
+echo "Evaluation starting at $(date)"
+echo "Checkpoints glob: ${checkpoints_glob}"
+echo "Matched checkpoints: $(ls -1 ${checkpoints_glob} 2>/dev/null | wc -l)"
+
+# Pass the glob QUOTED so the Python script expands it itself (one argument).
+# --restrict-to-common is intentionally OFF: each checkpoint is scored on the
+#   keypoints it predicts, and the per_keypoint_median_error.csv +
+#   n_predicted_keypoints column reveal any differences. Add --restrict-to-common
+#   if you want every checkpoint scored on only the keypoints ALL of them predict.
+python -u "$eval_cli_path" \
+    --labels "$labels_npz" \
+    --image-dir "$image_dir" \
+    --output-dir "$out_dir" \
+    --device cuda \
+    --batch-size 16 \
+    --pck-thresholds 10 20 40 \
+    --rank-by median_error_px \
+    --montage-top-k 5 \
+    --montage-worst-frames 9 \
+    "$checkpoints_glob"
+
+echo "Evaluation ends at $(date)"
+echo "Results in: ${out_dir}"
