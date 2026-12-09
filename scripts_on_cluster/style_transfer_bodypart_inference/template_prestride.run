@@ -22,7 +22,7 @@ echo "Hello from $(hostname)"
 
 . ~/spack/share/spack/setup-env.sh
 spack load ffmpeg
-conda activate poseforge
+conda activate poseforge-flygymv2
 
 cd "$HOME/poseforge"
 echo "Pre-stride starting at $(date)"
