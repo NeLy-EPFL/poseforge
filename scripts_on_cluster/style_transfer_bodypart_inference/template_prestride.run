@@ -11,8 +11,8 @@
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 36
-#SBATCH --mem 245GB
-#SBATCH --time 12:00:00
+#SBATCH --mem 32GB
+#SBATCH --time 02:00:00
 #SBATCH --partition=standard
 #SBATCH --qos=serial
 #SBATCH --output <<<LOG_OUTPUT_FILE>>>

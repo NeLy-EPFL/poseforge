@@ -15,11 +15,19 @@ Two stages, one script per unit of work, as requested:
 
 The number of variants is read from SELECTION_JSON (the interactive viewer's
 export: each body part -> a list of chosen checkpoints), so it always matches your
-picks. ``submit_all.sh`` submits each fly's pre-stride, then that fly's compose
-jobs with an afterok dependency on it.
+picks.
 
-Run this ON THE CLUSTER (where /work is mounted and SELECTION_JSON exists), from
-this directory.
+The two stages run on DIFFERENT clusters (CPU for pre-stride, GPU for compose)
+that share /work but not each other's scheduler, so they cannot use a job
+dependency. Two separate submit scripts are emitted:
+
+  * ``submit_prestride.sh`` -- run on the CPU cluster first.
+  * ``submit_compose.sh``   -- run on the GPU cluster AFTER pre-stride has
+    finished and the strided tree exists on /work.
+
+Run this generator ON EITHER CLUSTER (where /work is mounted and SELECTION_JSON
+exists), from this directory; the emitted ``.run`` scripts are identical wherever
+they are submitted.
 
 Downstream: run atomic-batch extraction on STRIDED_BASEDIR with BOTH
 --input-basedir and --nmf-sim-rendering-basedir pointing at it, and
@@ -122,14 +130,8 @@ def main() -> None:
     prestride_template = template_prestride_path.read_text()
     compose_template = template_compose_path.read_text()
 
-    # submit_all.sh lines, grouped so compose waits on its fly's pre-stride.
-    submit_lines = [
-        "#!/bin/bash",
-        "# Submit pre-stride (per fly) then compose (per fly x variant, afterok).",
-        "set -euo pipefail",
-        'cd "$(dirname "$0")/batch_scripts"',
-        "",
-    ]
+    prestride_names: list[str] = []
+    compose_names: list[str] = []
 
     for fly in FLIES:
         glob = fly_trial_glob(fly)
@@ -146,11 +148,7 @@ def main() -> None:
             .replace("<<<SEED>>>", str(PRESTRIDE_SEED))
         )
         (script_output_dir / f"{prestride_name}.run").write_text(prestride_script)
-
-        submit_lines.append(
-            f'pid=$(sbatch --parsable {prestride_name}.run)'
-        )
-        submit_lines.append(f'echo "fly {fly} pre-stride: $pid"')
+        prestride_names.append(prestride_name)
 
         for variant in range(num_variants):
             compose_name = f"compose_fly{fly}_variant{variant:02d}"
@@ -167,14 +165,31 @@ def main() -> None:
                 .replace("<<<SEED>>>", str(COMPOSE_SEED + variant))
             )
             (script_output_dir / f"{compose_name}.run").write_text(compose_script)
-            submit_lines.append(
-                f"sbatch --dependency=afterok:$pid {compose_name}.run"
-            )
-        submit_lines.append("")
+            compose_names.append(compose_name)
 
-    submit_path = this_dir / "submit_all.sh"
-    submit_path.write_text("\n".join(submit_lines) + "\n")
-    submit_path.chmod(submit_path.stat().st_mode | stat.S_IEXEC)
+    def write_submit(path: Path, names: list[str], header_lines: list[str]) -> None:
+        lines = ["#!/bin/bash"]
+        lines += [f"# {line}" for line in header_lines]
+        lines += ["set -euo pipefail", 'cd "$(dirname "$0")/batch_scripts"', ""]
+        lines += [f"sbatch {name}.run" for name in names]
+        path.write_text("\n".join(lines) + "\n")
+        path.chmod(path.stat().st_mode | stat.S_IEXEC)
+
+    # Two separate submits: the CPU and GPU clusters share /work but not each
+    # other's scheduler, so there is no cross-stage job dependency. Run compose
+    # only after pre-stride has finished and the strided tree exists on /work.
+    submit_prestride_path = this_dir / "submit_prestride.sh"
+    submit_compose_path = this_dir / "submit_compose.sh"
+    write_submit(
+        submit_prestride_path, prestride_names,
+        ["Stage 1 (CPU cluster): pre-stride, one job per fly. Run this FIRST."],
+    )
+    write_submit(
+        submit_compose_path, compose_names,
+        ["Stage 2 (GPU cluster): compose, one job per (fly, variant).",
+         "Run ONLY after stage 1 has finished and the strided tree exists on",
+         "/work (the two clusters share /work but not each other's scheduler)."],
+    )
 
     n_prestride = len(FLIES)
     n_compose = len(FLIES) * num_variants
@@ -184,7 +199,9 @@ def main() -> None:
         f"  flies: {FLIES}\n"
         f"  variants (from {SELECTION_JSON.name}): {num_variants}\n"
         f"  stride: {STRIDE}  ->  strided tree: {STRIDED_BASEDIR}\n"
-        f"Submit with:  bash {submit_path.name}\n"
+        f"Stage 1 (CPU cluster):  bash {submit_prestride_path.name}\n"
+        f"Stage 2 (GPU cluster):  bash {submit_compose_path.name}  "
+        "(after stage 1 finishes)\n"
         "Then extract atomic batches from STRIDED_BASEDIR with "
         "--minimum-time-diff-frames 1."
     )

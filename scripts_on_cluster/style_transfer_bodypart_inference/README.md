@@ -33,20 +33,29 @@ ever decoded, translated, or stored.
 Because the clips are already strided, every variant's compose reads tiny videos —
 the decode cost is paid once in stage 1, not re-paid by each of the four variants.
 
-## Usage (on the cluster)
+## Usage
+
+The two stages run on **different clusters** (CPU for pre-stride, GPU for compose)
+that share `/work` but not each other's scheduler, so there is no cross-stage job
+dependency — you gate stage 2 on stage 1 by hand.
 
 ```bash
 # 1. Save the viewer's "Export selection" here (each part -> list of checkpoints):
 #    ./selected_variants.json
 # 2. Generate the SLURM scripts (edit FLIES / paths at the top of gen_scripts.py):
 python gen_scripts.py
-# 3. Submit: pre-stride per fly, then compose per (fly, variant) with afterok deps:
-bash submit_all.sh
+
+# 3a. On the CPU cluster — pre-stride (one job per fly):
+bash submit_prestride.sh
+
+# 3b. After stage 1 has finished and strided_x20/ exists on /work,
+#     on the GPU cluster — compose (one job per fly x variant):
+bash submit_compose.sh
 ```
 
 Verify the three paths at the top of `gen_scripts.py` first:
 `SIMULATIONS_BASEDIR` (raw renders), `STRIDED_BASEDIR` (strided clips + their
-translated videos), and `SELECTION_JSON`.
+translated videos, on shared `/work`), and `SELECTION_JSON`.
 
 ## Downstream
 
@@ -59,4 +68,5 @@ decorrelated, so no further striding is needed.
 
 - `template_prestride.run`, `template_compose.run` — SLURM templates with
   `<<<PLACEHOLDERS>>>`.
-- `gen_scripts.py` — fills the templates and writes `batch_scripts/` + `submit_all.sh`.
+- `gen_scripts.py` — fills the templates and writes `batch_scripts/` +
+  `submit_prestride.sh` (CPU cluster) + `submit_compose.sh` (GPU cluster).
