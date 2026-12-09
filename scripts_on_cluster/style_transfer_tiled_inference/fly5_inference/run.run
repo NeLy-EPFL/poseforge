@@ -1,0 +1,36 @@
+#!/bin/bash -l
+
+#SBATCH --job-name fly5_probe
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 8
+#SBATCH --mem 64GB
+#SBATCH --time 2:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_tiled_inference/fly5_inference/fly5_probe_%j.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+cd $HOME/poseforge
+
+# A handful of pose-diverse frames (8 subsegments x 2 frames = 16) translated with
+# all 8 style variants -> 128 styled frames + per-frame montages. Lightweight: no
+# full-trial inference. Edit --num-subsegments / --frames-per-subsegment to widen.
+output_dir="/work/upramdya/stimpfli/poseforge/style_transfer/fly5_inference_probe/BO_Gal4_fly5_trial001"
+
+echo "Start fly5 probe inference at $(date)"
+python -u scripts_on_cluster/style_transfer_tiled_inference/fly5_inference/generate_probe_set.py \
+    --output-dir "$output_dir" \
+    --trial-name BO_Gal4_fly5_trial001 \
+    --num-subsegments 8 \
+    --frames-per-subsegment 2 \
+    --patch-batch-size 256 \
+    --weight-type cosine \
+    --seed 0 \
+    --device cuda
+echo "Finished fly5 probe inference at $(date)"
