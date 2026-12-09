@@ -412,3 +412,181 @@ class DomainRandomization(nn.Module):
         if self.gamma_p > 0:
             parts.append(f"gamma({self.gamma_range}, p={self.gamma_p})")
         return f"{self.__class__.__name__}({', '.join(parts)})"
+
+
+class RandomAffineJitter(nn.Module):
+    """Random in-plane affine jitter: translation, rotation and scale.
+
+    Applies a single rigid-plus-scale affine warp (translate + rotate about
+    the image centre + isotropic scale) to each frame, and transforms the
+    x-y keypoint labels by the exact same forward transform so image and
+    labels stay consistent. Depth labels are unaffected because an in-plane
+    affine does not change camera-frame z.
+
+    Motivation: even when synthetic frames are spatially registered, the
+    registration of the real target frames is derived from a human-labelled
+    model and therefore carries residual translation / rotation jitter. A
+    model trained on perfectly registered synthetic data can exploit the
+    fixed object position to memorise which leg sits where. Injecting small
+    geometric jitter breaks that position-to-identity shortcut and matches
+    the residual misregistration present at inference time.
+
+    Operates on GPU tensors of shape (N, C, H, W) with values in [0, 1].
+    Areas revealed outside the original frame are filled with zeros, the
+    same padding convention used by RandomScaleCrop.
+    """
+
+    def __init__(
+        self,
+        max_translation_px: float = 50.0,
+        max_rotation_deg: float = 10.0,
+        scale_range: tuple[float, float] = (0.9, 1.1),
+        p: float = 0.8,
+    ):
+        """
+        Args:
+            max_translation_px: Maximum absolute translation along each axis,
+                in input-image pixels. Per-sample translation is sampled
+                uniformly from [-max_translation_px, +max_translation_px].
+            max_rotation_deg: Maximum absolute rotation, in degrees. Per
+                sample rotation is sampled uniformly from
+                [-max_rotation_deg, +max_rotation_deg].
+            scale_range: (min_scale, max_scale), isotropic scale sampled
+                uniformly from this range. (1.0, 1.0) disables scaling.
+            p: Probability of applying the jitter to each sample. Samples not
+                selected pass through unchanged (identity transform).
+        """
+        super().__init__()
+        self.max_translation_px = float(max_translation_px)
+        self.max_rotation_deg = float(max_rotation_deg)
+        self.scale_min, self.scale_max = scale_range
+        self.p = float(p)
+
+        if self.scale_min <= 0 or self.scale_max <= 0:
+            raise ValueError("scale_range values must be positive")
+        if self.scale_min > self.scale_max:
+            raise ValueError("scale_range[0] must be <= scale_range[1]")
+
+    def forward(
+        self,
+        frames: torch.Tensor,
+        xy_labels: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            frames: (N, C, H, W), float in [0, 1].
+            xy_labels: (N, n_keypoints, 2), keypoint positions in input-image
+                pixel coordinates (x, y).
+
+        Returns:
+            augmented_frames: (N, C, H, W), same size as input.
+            augmented_xy_labels: (N, n_keypoints, 2), transformed labels.
+        """
+        if not self.training:
+            return frames, xy_labels
+
+        N, C, H, W = frames.shape
+        device = frames.device
+        dtype = frames.dtype
+
+        # Decide which samples get augmented.
+        apply_mask = (torch.rand(N, device=device) < self.p).to(torch.float32)
+
+        # Sample per-sample transform parameters. Where apply_mask is 0 the
+        # parameters are forced to the identity (no translation / rotation,
+        # unit scale) so those samples pass through untouched.
+        angle = (
+            torch.empty(N, device=device).uniform_(
+                -self.max_rotation_deg, self.max_rotation_deg
+            )
+            * math.pi
+            / 180.0
+        ) * apply_mask
+        scale = torch.empty(N, device=device).uniform_(self.scale_min, self.scale_max)
+        scale = scale * apply_mask + (1.0 - apply_mask)  # identity -> 1.0
+        translation_x = (
+            torch.empty(N, device=device).uniform_(
+                -self.max_translation_px, self.max_translation_px
+            )
+            * apply_mask
+        )
+        translation_y = (
+            torch.empty(N, device=device).uniform_(
+                -self.max_translation_px, self.max_translation_px
+            )
+            * apply_mask
+        )
+
+        cos_a = torch.cos(angle)
+        sin_a = torch.sin(angle)
+        center_x = (W - 1) / 2.0
+        center_y = (H - 1) / 2.0
+
+        # Forward affine in pixel space, applied to LABELS:
+        #   p' = scale * R @ (p - c) + c + t
+        # Build the batched 3x3 homogeneous matrix forward_matrix.
+        forward_matrix = torch.zeros(N, 3, 3, device=device, dtype=torch.float32)
+        a11 = scale * cos_a
+        a12 = -scale * sin_a
+        a21 = scale * sin_a
+        a22 = scale * cos_a
+        forward_matrix[:, 0, 0] = a11
+        forward_matrix[:, 0, 1] = a12
+        forward_matrix[:, 1, 0] = a21
+        forward_matrix[:, 1, 1] = a22
+        forward_matrix[:, 0, 2] = (
+            center_x + translation_x - a11 * center_x - a12 * center_y
+        )
+        forward_matrix[:, 1, 2] = (
+            center_y + translation_y - a21 * center_x - a22 * center_y
+        )
+        forward_matrix[:, 2, 2] = 1.0
+
+        # grid_sample needs the INVERSE transform (output pixel -> input pixel),
+        # expressed in normalised [-1, 1] coordinates (align_corners=True).
+        inverse_matrix = torch.linalg.inv(forward_matrix)
+
+        # Pixel <-> normalised-coordinate change of basis (align_corners=True):
+        #   norm = normalize_matrix @ pixel_homogeneous
+        normalize_matrix = torch.tensor(
+            [
+                [2.0 / (W - 1), 0.0, -1.0],
+                [0.0, 2.0 / (H - 1), -1.0],
+                [0.0, 0.0, 1.0],
+            ],
+            device=device,
+            dtype=torch.float32,
+        )
+        unnormalize_matrix = torch.linalg.inv(normalize_matrix)
+        theta_full = (
+            normalize_matrix[None] @ inverse_matrix @ unnormalize_matrix[None]
+        )
+        theta = theta_full[:, :2, :]  # (N, 2, 3)
+
+        grid = F.affine_grid(theta, (N, C, H, W), align_corners=True)
+        warped = F.grid_sample(
+            frames.to(torch.float32),
+            grid.to(torch.float32),
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=True,
+        ).to(dtype)
+
+        # Transform labels by the forward pixel-space affine.
+        labels = xy_labels.to(torch.float32)
+        ones = torch.ones(N, labels.shape[1], 1, device=device)
+        labels_homogeneous = torch.cat([labels, ones], dim=-1)  # (N, K, 3)
+        transformed = torch.einsum(
+            "nij,nkj->nki", forward_matrix, labels_homogeneous
+        )
+        augmented_xy = transformed[..., :2].to(xy_labels.dtype)
+
+        return warped, augmented_xy
+
+    def __repr__(self):
+        return (
+            f"{self.__class__.__name__}("
+            f"max_translation_px={self.max_translation_px}, "
+            f"max_rotation_deg={self.max_rotation_deg}, "
+            f"scale_range=({self.scale_min}, {self.scale_max}), p={self.p})"
+        )

@@ -130,6 +130,23 @@ class LossConfig(SerializableDataClass):
     # Std dev (in heatmap pixels) of Gaussian used to generate target x-y heatmaps. Note
     # that a pixel on the heatmap may correspond to multiple pixels in the input image.
     heatmap_sigma: float = 2.0
+    # --- Heatmap sigma annealing (coarse-to-fine curriculum) ---
+    # When enabled, the target-heatmap Gaussian starts very coarse and is
+    # annealed to a fine value over training. A coarse early target makes fine
+    # local features useless, forcing the model onto large-spatial-context
+    # (anatomy-tracing) features before it is allowed to refine precision.
+    # Start/end are given in INPUT-IMAGE pixels and converted to heatmap pixels
+    # at runtime using the model's measured stride (image_px / heatmap_px). When
+    # disabled, the fixed `heatmap_sigma` above is used throughout.
+    heatmap_sigma_anneal_enabled: bool = False
+    # Coarse starting sigma, in input-image pixels.
+    heatmap_sigma_start_image_px: float = 15.0
+    # Fine ending sigma, in input-image pixels. ~4.0 matches the fixed
+    # production heatmap_sigma=2.0 at the 912px / 464-heatmap stride (~1.97).
+    heatmap_sigma_end_image_px: float = 4.0
+    # Fraction of total training steps over which sigma decays linearly from
+    # start to end; held at the end value afterwards.
+    heatmap_sigma_anneal_frac: float = 0.5
     # Std dev (in depth bins) of Gaussian used to generate soft target depth distr
     depth_sigma_bins: float = 1.0
     # Weight for x-y heatmap loss term
@@ -156,6 +173,24 @@ class AugmentationConfig(SerializableDataClass):
     scale_crop_range: tuple[float, float] = (0.7, 1.3)
     # Probability of applying scale crop per sample
     scale_crop_p: float = 0.5
+
+    # --- RandomAffineJitter (translation + rotation + scale, label-aware) ---
+    # Small in-plane affine jitter. Unlike scale_crop (which only zooms), this
+    # also translates and rotates, breaking the fixed object position that lets
+    # the model memorise which leg sits where in spatially-registered synthetic
+    # data, and matching the residual misregistration of the real target frames
+    # (whose registration comes from a human-labelled model). Labels are
+    # transformed by the same affine; depth is unaffected (in-plane transform).
+    affine_jitter_enabled: bool = False
+    # Maximum absolute translation along each axis, in input-image pixels
+    # (sampled uniformly in [-max, +max]).
+    affine_max_translation_px: float = 50.0
+    # Maximum absolute rotation in degrees (sampled uniformly in [-max, +max]).
+    affine_max_rotation_deg: float = 10.0
+    # Isotropic scale factor range (uniform). (1.0, 1.0) disables scaling.
+    affine_scale_range: tuple[float, float] = (0.9, 1.1)
+    # Probability of applying the affine jitter per sample.
+    affine_p: float = 0.8
 
     # --- DomainRandomization (photometric jitter) ---
     # Enable domain randomization augmentation

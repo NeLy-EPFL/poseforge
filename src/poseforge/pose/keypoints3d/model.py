@@ -856,6 +856,10 @@ class Pose2p5DLoss(nn.Module):
         depth_ce_loss_weight: float = 1.0,
         depth_l1_loss_weight: float = 0.25,
         oob_treatment: str = "drop",
+        heatmap_sigma_anneal_enabled: bool = False,
+        heatmap_sigma_start_image_px: float = 15.0,
+        heatmap_sigma_end_image_px: float = 4.0,
+        heatmap_sigma_anneal_frac: float = 0.5,
     ):
         """
         Args:
@@ -877,6 +881,12 @@ class Pose2p5DLoss(nn.Module):
         super().__init__()
         self.heatmap_loss_func = heatmap_loss_func.lower()
         self.heatmap_sigma = heatmap_sigma
+        # Heatmap-sigma annealing state. `heatmap_sigma` is mutated in place by
+        # `update_heatmap_sigma_for_progress` during training when enabled.
+        self.heatmap_sigma_anneal_enabled = heatmap_sigma_anneal_enabled
+        self.heatmap_sigma_start_image_px = heatmap_sigma_start_image_px
+        self.heatmap_sigma_end_image_px = heatmap_sigma_end_image_px
+        self.heatmap_sigma_anneal_frac = heatmap_sigma_anneal_frac
         self.depth_sigma_bins = depth_sigma_bins
         self.xy_loss_weight = xy_loss_weight
         self.depth_ce_loss_weight = depth_ce_loss_weight
@@ -912,10 +922,45 @@ class Pose2p5DLoss(nn.Module):
             depth_ce_loss_weight=loss_config.depth_ce_loss_weight,
             depth_l1_loss_weight=loss_config.depth_l1_loss_weight,
             oob_treatment=loss_config.oob_treatment,
+            heatmap_sigma_anneal_enabled=loss_config.heatmap_sigma_anneal_enabled,
+            heatmap_sigma_start_image_px=loss_config.heatmap_sigma_start_image_px,
+            heatmap_sigma_end_image_px=loss_config.heatmap_sigma_end_image_px,
+            heatmap_sigma_anneal_frac=loss_config.heatmap_sigma_anneal_frac,
         )
 
         logging.info("Created Pose2p5DLoss from loss config")
         return obj
+
+    def update_heatmap_sigma_for_progress(
+        self, progress: float, image_to_heatmap_stride: float
+    ) -> float:
+        """Set `self.heatmap_sigma` for the current training progress.
+
+        Linearly anneals the target-heatmap Gaussian from
+        `heatmap_sigma_start_image_px` to `heatmap_sigma_end_image_px` (both in
+        input-image pixels) over the first `heatmap_sigma_anneal_frac` of
+        training, then holds it at the end value. The image-space sigma is
+        converted to heatmap-pixel units using the model stride
+        (image_px / heatmap_px) and written to `self.heatmap_sigma`.
+
+        Args:
+            progress: Training progress in [0, 1] (global_step / total_steps).
+            image_to_heatmap_stride: Input-image pixels per heatmap pixel.
+
+        Returns:
+            The heatmap-pixel sigma that was set (for logging).
+        """
+        frac = self.heatmap_sigma_anneal_frac
+        if frac <= 0:
+            alpha = 1.0
+        else:
+            alpha = min(progress / frac, 1.0)
+        image_sigma = (
+            (1.0 - alpha) * self.heatmap_sigma_start_image_px
+            + alpha * self.heatmap_sigma_end_image_px
+        )
+        self.heatmap_sigma = image_sigma / image_to_heatmap_stride
+        return self.heatmap_sigma
 
     @staticmethod
     def _expand_xy_labels_to_gaussian_heatmaps(

@@ -64,6 +64,7 @@ class Pose2p5DPipeline:
 
         # Set up augmentations
         scale_crop_aug = None
+        affine_jitter_aug = None
         domain_rand_aug = None
         if augmentation_config is not None:
             if augmentation_config.scale_crop_enabled:
@@ -74,6 +75,16 @@ class Pose2p5DPipeline:
                 )
                 scale_crop_aug.train()
                 logging.info(f"Scale crop augmentation enabled: {scale_crop_aug}")
+            if augmentation_config.affine_jitter_enabled:
+                from poseforge.pose.data.augmentations import RandomAffineJitter
+                affine_jitter_aug = RandomAffineJitter(
+                    max_translation_px=augmentation_config.affine_max_translation_px,
+                    max_rotation_deg=augmentation_config.affine_max_rotation_deg,
+                    scale_range=augmentation_config.affine_scale_range,
+                    p=augmentation_config.affine_p,
+                )
+                affine_jitter_aug.train()
+                logging.info(f"Affine jitter augmentation enabled: {affine_jitter_aug}")
             if augmentation_config.domain_randomization_enabled:
                 from poseforge.pose.data.augmentations import DomainRandomization
                 domain_rand_aug = DomainRandomization(
@@ -132,6 +143,20 @@ class Pose2p5DPipeline:
         if self.loss_func is None:
             raise ValueError("Loss function must be provided for training")
 
+        # Heatmap-sigma annealing bookkeeping. The image->heatmap stride is
+        # measured lazily from the first forward pass (it depends on the input
+        # size and the model), then reused for the whole run.
+        total_steps = max(1, n_epochs * n_batches_per_epoch)
+        heatmap_image_to_heatmap_stride = None
+        if self.loss_func.heatmap_sigma_anneal_enabled:
+            logging.info(
+                "Heatmap sigma annealing enabled: "
+                f"{self.loss_func.heatmap_sigma_start_image_px:.1f}px -> "
+                f"{self.loss_func.heatmap_sigma_end_image_px:.1f}px (image space) "
+                f"over the first {self.loss_func.heatmap_sigma_anneal_frac:.0%} "
+                f"of {total_steps} steps."
+            )
+
         # Training loop
         self.model.train()
         for epoch_idx in range(n_epochs):
@@ -170,12 +195,33 @@ class Pose2p5DPipeline:
                         frames_collapsed, xy_labels
                     )
 
+                if affine_jitter_aug is not None:
+                    frames_collapsed, xy_labels = affine_jitter_aug(
+                        frames_collapsed, xy_labels
+                    )
+
                 if domain_rand_aug is not None:
                     frames_collapsed = domain_rand_aug(frames_collapsed)
 
                 # Run models
                 with torch.amp.autocast(self.device_type, enabled=self.use_float16):
                     pred_dict = self.model(frames_collapsed)
+
+                    # Anneal the target-heatmap sigma (coarse -> fine) before
+                    # building the loss targets. The stride is measured once
+                    # from the first forward pass.
+                    if self.loss_func.heatmap_sigma_anneal_enabled:
+                        if heatmap_image_to_heatmap_stride is None:
+                            heatmap_image_to_heatmap_stride = (
+                                frames_collapsed.shape[-2]
+                                / pred_dict["xy_heatmaps"].shape[-2]
+                            )
+                        global_step = epoch_idx * n_batches_per_epoch + step_idx
+                        progress = global_step / total_steps
+                        self.loss_func.update_heatmap_sigma_for_progress(
+                            progress, heatmap_image_to_heatmap_stride
+                        )
+
                     loss_dict = self.loss_func(
                         pred_dict,
                         xy_labels=xy_labels,
@@ -225,6 +271,12 @@ class Pose2p5DPipeline:
                         avg_loss_dict=avg_loss_dict,
                         throughput=throughput,
                     )
+                    if self.loss_func.heatmap_sigma_anneal_enabled:
+                        global_step = epoch_idx * n_batches_per_epoch + step_idx
+                        writer.add_scalar(
+                            "train/heatmap_sigma_px", self.loss_func.heatmap_sigma,
+                            global_step,
+                        )
 
                 # Run validation
                 if (
