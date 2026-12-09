@@ -13,11 +13,11 @@
 #     image location (realism; lower better).
 # Writes comparison.csv, best_per_run.csv, per-part ranking charts and montages.
 #
-# TUNED FOR SPEED: it runs on as FEW eval crops as give a stable ranking and
-# subsamples checkpoints, so the whole sweep is minutes, not hours. The two knobs
-# to trade speed for resolution are NUM_CROPS and EPOCH_INTERVAL below. Because
-# every checkpoint is scored on the identical crops, even a noisy absolute KID
-# still ranks checkpoints fairly (the comparison is paired).
+# This compares EVERY saved checkpoint of each part's run and picks that part's
+# best one independently. Speed comes from the eval set being small (NUM_CROPS),
+# NOT from skipping checkpoints -- every checkpoint is scored on the identical
+# crops, so the paired silhouette/KID ranking stays fair even with few crops, and
+# the full sweep over all checkpoints of all six parts is still only a few minutes.
 
 #SBATCH --job-name select_bodypart_models
 #SBATCH --nodes 1
@@ -49,13 +49,16 @@ CHECKPOINTS_BASEDIR="${OUTPUT_BASE}/checkpoints"
 DATASET_ROOT="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
 OUTPUT_DIR="${OUTPUT_BASE}/model_selection"
 
-# >>> Speed knobs <<<
-# Crops per part scored for EVERY checkpoint (the same set throughout). 24 gives
-# a stable silhouette mean and a usable paired KID; raise for a tighter KID.
-NUM_CROPS=24
-# Only score every Nth epoch (0 = every checkpoint). 10 keeps ~1 checkpoint per
-# 10 epochs -- enough to locate each run's best without loading all of them.
-EPOCH_INTERVAL=10
+# Crops per part scored for EVERY checkpoint (the same set throughout). This is
+# the "few frames" knob -- it sets how many eval samples each checkpoint is judged
+# on, NOT how many checkpoints are compared. 48 gives a stable silhouette mean and
+# a usable paired KID; raise for a tighter KID.
+NUM_CROPS=48
+# Score every Nth epoch (0 = EVERY saved checkpoint). Keep this 0: the whole point
+# is to find each part's best checkpoint, so all epochs must be compared -- and it
+# is cheap (scoring every checkpoint of all six parts is only a few minutes).
+# Raise it only if a run has so many checkpoints that scoring all is too slow.
+EPOCH_INTERVAL=0
 # Score only runs whose folder name contains this (empty = no filter). Pins one
 # training batch; "20261207" keeps the Dec 7 runs and drops the older Dec 1 batch.
 RUN_NAME_CONTAINS="20261207"
