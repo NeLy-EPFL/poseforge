@@ -60,9 +60,9 @@ import torch  # noqa: E402
 import yaml  # noqa: E402
 
 from poseforge.pose.keypoints3d import config as keypoints3d_config  # noqa: E402
-from poseforge.pose.keypoints3d.scripts.run_video_inference import (  # noqa: E402
-    _load_pipeline,
-    _resolve_model_dir,
+from poseforge.pose.keypoints3d import (  # noqa: E402
+    Pose2p5DModel,
+    Pose2p5DPipeline,
 )
 
 try:
@@ -80,6 +80,58 @@ logger = logging.getLogger(__name__)
 GROUND_TRUTH_COLOR = "lime"
 PREDICTION_COLOR = "red"
 LINK_COLOR = "yellow"
+
+
+# ---------------------------------------------------------------------------
+# Model loading. Inlined from run_video_inference on purpose: importing that
+# module pulls in poseforge.neuromechfly.constants -> flygym -> mediapy, none of
+# which this eval needs, and mediapy fails to import in some envs. Keeping the
+# import surface to the pose model classes alone avoids that whole chain.
+# ---------------------------------------------------------------------------
+def _resolve_model_dir(checkpoint_path: Path) -> Path:
+    """Infer the run directory from ``<run_dir>/checkpoints/<checkpoint_file>``."""
+    checkpoint_path = checkpoint_path.expanduser().resolve()
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    if checkpoint_path.parent.name != "checkpoints":
+        raise ValueError(
+            "Expected '<run_dir>/checkpoints/*.model.pth', got: "
+            f"{checkpoint_path}"
+        )
+    return checkpoint_path.parent.parent
+
+
+def _load_pipeline(
+    model_dir: Path, checkpoint_path: Path, device: str
+) -> tuple[Pose2p5DPipeline, tuple[int, int]]:
+    """Build the architecture, load weights, return the pipeline + image size."""
+    arch_config_path = model_dir / "configs" / "model_architecture_config.yaml"
+    if not arch_config_path.is_file():
+        arch_config_path = model_dir / "model_architecture_config.yaml"
+    if not arch_config_path.is_file():
+        raise FileNotFoundError(
+            f"Architecture config not found in {model_dir}/configs/ or {model_dir}/"
+        )
+
+    data_config_path = model_dir / "configs" / "data_config.yaml"
+    if not data_config_path.is_file():
+        data_config_path = model_dir / "data_config.yaml"
+    if not data_config_path.is_file():
+        raise FileNotFoundError(
+            f"Data config not found in {model_dir}/configs/ or {model_dir}/"
+        )
+
+    with open(data_config_path, "r") as handle:
+        data_config = yaml.safe_load(handle)
+    image_size = tuple(data_config.get("input_image_size", (256, 256)))
+
+    arch_config = keypoints3d_config.ModelArchitectureConfig.load(arch_config_path)
+    model = Pose2p5DModel.create_architecture_from_config(arch_config)
+    model.load_weights_from_config(
+        keypoints3d_config.ModelWeightsConfig(model_weights=str(checkpoint_path))
+    )
+    pipeline = Pose2p5DPipeline(model, device=device, use_float16=True)
+    return pipeline, image_size
 
 
 # ---------------------------------------------------------------------------
