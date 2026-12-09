@@ -56,6 +56,12 @@ NUM_CROPS=24
 # Only score every Nth epoch (0 = every checkpoint). 10 keeps ~1 checkpoint per
 # 10 epochs -- enough to locate each run's best without loading all of them.
 EPOCH_INTERVAL=10
+# Score only runs whose folder name contains this (empty = no filter). Pins one
+# training batch; "20261207" keeps the Dec 7 runs and drops the older Dec 1 batch.
+RUN_NAME_CONTAINS="20261207"
+# Score only the most recent N runs of each part (0 = every run). Run folders are
+# named "<timestamp>_cut_bodypart_<part>", so 1 = the latest run per part.
+MAX_RUNS_PER_PART=1
 # Held-out split to score on.
 SPLIT="test"
 
@@ -73,6 +79,8 @@ python -u -m poseforge.style_transfer.scripts.select_bodypart_models \
     --split "$SPLIT" \
     --num-crops "$NUM_CROPS" \
     --epoch-interval "$EPOCH_INTERVAL" \
+    --run-name-contains "$RUN_NAME_CONTAINS" \
+    --max-runs-per-part "$MAX_RUNS_PER_PART" \
     --kid-subset-size "$NUM_CROPS" \
     --primary-metric combined \
     --device cuda

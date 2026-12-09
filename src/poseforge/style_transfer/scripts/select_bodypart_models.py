@@ -83,6 +83,14 @@ class Config:
 
     # Only score every Nth epoch (0 = every available checkpoint).
     epoch_interval: int = 0
+    # Keep only runs whose folder name contains this substring (None = no filter).
+    # Use it to pin one training batch, e.g. "20261207" for the Dec 7 runs.
+    run_name_contains: str | None = None
+    # Keep only the most recent N runs per part (0 = all runs). Run folders are
+    # named "<timestamp>_cut_bodypart_<part>", so the most recent sort last; set
+    # to 1 to score only the latest run of each part. Applied after the
+    # run_name_contains filter.
+    max_runs_per_part: int = 0
     # Metric that decides each run's best checkpoint and the run ranking:
     # "iou", "dice", "kid", or "combined" (sum of the IoU and KID ranks).
     primary_metric: str = "combined"
@@ -340,9 +348,13 @@ def main(config: Config) -> None:
             logging.warning("Unknown part %r; skipping.", part)
             continue
         runs = _find_part_runs(config.checkpoints_basedir, part)
+        if config.run_name_contains:
+            runs = [run for run in runs if config.run_name_contains in run.name]
         if not runs:
             logging.warning("No runs found for part %r; skipping.", part)
             continue
+        if config.max_runs_per_part > 0 and len(runs) > config.max_runs_per_part:
+            runs = runs[-config.max_runs_per_part:]  # most recent (timestamp-sorted)
 
         print(f"\n=== {part}: {len(runs)} run(s) ===")
         crops = build_eval_crops(
