@@ -71,8 +71,6 @@ class Config:
 
     # Carry the full-simulation raw/ group over verbatim (large). Off by default.
     keep_raw: bool = False
-    # Re-encode CRF for the strided videos (lossless-ish).
-    crf: int = 15
     # Parallel subsegments (-1 = all cores, 0 = serial).
     n_jobs: int = -1
     # Skip a subsegment whose output h5 already exists.
@@ -157,17 +155,16 @@ def process_subsegment(subsegment_dir: Path, config: Config) -> str:
         return f"SKIP (no frames kept): {relative}"
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    ffmpeg_params = ["-crf", str(config.crf), "-preset", "slow",
-                     "-profile:v", "high", "-level", "4.0"]
     for filename in (config.render_filename, config.segment_filename,
                      *config.extra_video_filenames):
         source = subsegment_dir / filename
         if not source.is_file():
             continue
         frames, fps = read_frames_from_video(source, frame_indices=kept)
-        write_frames_to_video(
-            output_dir / filename, frames, fps=fps, ffmpeg_params=ffmpeg_params
-        )
+        # Default encoding -- matches the rest of the repo and the pvio build on
+        # the cluster env (poseforge-flygymv2), whose write_frames_to_video has no
+        # ffmpeg_params kwarg.
+        write_frames_to_video(output_dir / filename, frames, fps=fps)
         del frames
     _write_strided_h5(
         labels_src, output_dir / config.labels_filename, kept, num_frames,
