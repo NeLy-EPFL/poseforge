@@ -1,0 +1,62 @@
+# Body-part tiled style transfer — stride + translate
+
+Produce the per-body-part translated dataset by translating only a temporally
+**decorrelated subset** of the simulation frames, rather than whole clips.
+
+The previous full-video effort translated every frame and let the downstream
+sampler discard ~95% of them. That wasted GPU time and OOM-killed jobs: the
+readers buffer the whole video in CPU RAM, which blows the per-CPU memory cap.
+Here the subsampling happens once, at the source, so only the kept frames are
+ever decoded, translated, or stored.
+
+## Two stages
+
+1. **Pre-stride** (CPU, one job per fly) —
+   `poseforge.style_transfer.scripts.prestride_subsegments`
+   Keeps every `STRIDE`-th frame of each subsegment (per-subsegment random phase)
+   and writes frame-aligned strided copies of the render + segment-id videos and
+   the labels h5 (`postprocessed/*` subsampled by the same kept indices; `raw/`
+   dropped) into `STRIDED_BASEDIR`. Memory-safe: pvio seeks per requested frame
+   and h5py fancy-indexes, so peak RAM scales with the kept frames, not the clip
+   length. Strided video frame *j* corresponds to original frame `kept[j]`, and
+   the strided labels are sliced by the same `kept`, so positional
+   video↔label alignment is preserved exactly.
+
+2. **Compose** (GPU, one job per (fly, variant)) —
+   `poseforge.style_transfer.scripts.run_bodypart_tiled_inference` (tree mode)
+   Loads that variant's six per-body-part generators **once** and composites every
+   strided subsegment of the fly, routing each pixel to its body part's model.
+   Writes one video per subsegment next to the strided h5. Variants are the
+   interactive Pareto viewer's index-aligned picks (variant *k* = each part's
+   *k*-th checkpoint). Resumable (existing outputs are skipped).
+
+Because the clips are already strided, every variant's compose reads tiny videos —
+the decode cost is paid once in stage 1, not re-paid by each of the four variants.
+
+## Usage (on the cluster)
+
+```bash
+# 1. Save the viewer's "Export selection" here (each part -> list of checkpoints):
+#    ./selected_variants.json
+# 2. Generate the SLURM scripts (edit FLIES / paths at the top of gen_scripts.py):
+python gen_scripts.py
+# 3. Submit: pre-stride per fly, then compose per (fly, variant) with afterok deps:
+bash submit_all.sh
+```
+
+Verify the three paths at the top of `gen_scripts.py` first:
+`SIMULATIONS_BASEDIR` (raw renders), `STRIDED_BASEDIR` (strided clips + their
+translated videos), and `SELECTION_JSON`.
+
+## Downstream
+
+Extract atomic batches from `STRIDED_BASEDIR` with **both** `--input-basedir` and
+`--nmf-sim-rendering-basedir` pointing at it (translated videos and strided h5 sit
+in one tree) and `--minimum-time-diff-frames 1` — the clips are already
+decorrelated, so no further striding is needed.
+
+## Files
+
+- `template_prestride.run`, `template_compose.run` — SLURM templates with
+  `<<<PLACEHOLDERS>>>`.
+- `gen_scripts.py` — fills the templates and writes `batch_scripts/` + `submit_all.sh`.

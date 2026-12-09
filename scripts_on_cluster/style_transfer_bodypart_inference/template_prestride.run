@@ -1,0 +1,38 @@
+#!/bin/bash -l
+
+# Pre-stride one fly's simulation subsegments (CPU). For every subsegment of this
+# fly's trials it keeps every STRIDE-th frame (per-subsegment random phase) and
+# writes strided, frame-aligned copies of the render + segment-id videos and the
+# labels h5 (postprocessed/* subsampled; raw/ dropped) into OUTPUT_BASEDIR.
+# Memory-safe: only the kept frames are ever read (no whole-clip buffering), so it
+# does not hit the per-CPU memory cap. One job per fly keeps wall-time bounded.
+
+#SBATCH --job-name <<<JOB_NAME>>>
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 36
+#SBATCH --mem 245GB
+#SBATCH --time 12:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output <<<LOG_OUTPUT_FILE>>>
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+cd "$HOME/poseforge"
+echo "Pre-stride starting at $(date)"
+
+python -u -m poseforge.style_transfer.scripts.prestride_subsegments \
+    --input-basedir "<<<INPUT_BASEDIR>>>" \
+    --output-basedir "<<<OUTPUT_BASEDIR>>>" \
+    --simulation-name-glob "<<<SIMULATION_NAME_GLOB>>>" \
+    --stride <<<STRIDE>>> \
+    --seed <<<SEED>>> \
+    --n-jobs 36
+
+echo "Pre-stride ends at $(date)"

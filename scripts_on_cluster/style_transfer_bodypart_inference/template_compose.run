@@ -1,0 +1,45 @@
+#!/bin/bash -l
+
+# Composite ONE variant for ONE fly (GPU). Tree mode: loads this variant's six
+# per-body-part generators ONCE and composites every strided subsegment of the
+# fly's trials, routing each pixel to its body part's model. Writes one video per
+# subsegment next to its strided labels h5 (so extraction finds translated + h5 in
+# one tree). Resumable: existing outputs are skipped, so a timeout just needs a
+# resubmit. Clips are already strided (~tens of frames), so RAM stays low.
+
+#SBATCH --job-name <<<JOB_NAME>>>
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 8
+#SBATCH --mem 32GB
+#SBATCH --time 08:00:00
+#SBATCH --partition=l40s
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output <<<LOG_OUTPUT_FILE>>>
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+cd "$HOME/poseforge"
+echo "Compose starting at $(date)"
+
+python -u -m poseforge.style_transfer.scripts.run_bodypart_tiled_inference \
+    --model-checkpoints-json "<<<SELECTION_JSON>>>" \
+    --simulations-basedir "<<<SIMULATIONS_BASEDIR>>>" \
+    --output-basedir "<<<OUTPUT_BASEDIR>>>" \
+    --simulation-name-glob "<<<SIMULATION_NAME_GLOB>>>" \
+    --variant-index <<<VARIANT_INDEX>>> \
+    --output-video-filename "<<<OUTPUT_VIDEO_FILENAME>>>" \
+    --render-filename processed_nmf_sim_render_grayscale.mp4 \
+    --feather-px 12 --weight-type cosine \
+    --restrict-to-region --randomize-seams \
+    --seed <<<SEED>>> \
+    --device cuda
+
+echo "Compose ends at $(date)"

@@ -42,6 +42,7 @@ Example:
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 from dataclasses import dataclass
@@ -74,11 +75,30 @@ class Config:
     # JSON mapping each model key in MODEL_ORDER to a checkpoint, or to a LIST of
     # checkpoints (the viewer's exported selection) -> one video per variant.
     model_checkpoints_json: Path
+
+    # --- Single-clip mode (quick tests): give both of these. ---
     # Subsegment directory holding the render and segment-id videos.
-    simulation_dir: Path
+    simulation_dir: Path | None = None
     # Where the composited video is written. With several variants, the variant
     # index is inserted before the suffix (<stem>_variant00.mp4, _variant01, ...).
-    output_path: Path
+    output_path: Path | None = None
+
+    # --- Tree mode (cluster: one job per fly x variant): give both of these. ---
+    # Root of the (pre-strided) simulation tree; every subsegment under it holding
+    # a render video is composited. Loads each variant's 6 generators ONCE and
+    # reuses them across all subsegments (no per-clip reload).
+    simulations_basedir: Path | None = None
+    # Mirror root for the outputs (per-subsegment structure is preserved).
+    output_basedir: Path | None = None
+    # Restrict to subsegments whose top-level trial dir matches (shard by fly),
+    # e.g. "BO_Gal4_fly1_*".
+    simulation_name_glob: str = "*"
+    # Output video filename written inside each subsegment's mirror dir; the
+    # variant index is inserted before the suffix when there are several variants.
+    output_video_filename: str = "translated_bodypart.mp4"
+    # Skip a subsegment whose output already exists (resumable; just resubmit).
+    skip_existing: bool = True
+
     # Composite only this variant index (for parallelizing across jobs); None = all.
     variant_index: int | None = None
 
@@ -203,12 +223,84 @@ def _load_pipelines(checkpoint_by_model: dict[str, str], device: str) -> dict:
     return pipelines
 
 
+def _composite_clip(
+    pipelines: dict,
+    simulation_dir: Path,
+    config: Config,
+    model_label_groups: dict,
+    palette: np.ndarray,
+) -> tuple[list[np.ndarray], float]:
+    """Composite one subsegment with already-loaded pipelines. Memory-safe:
+    reads only this clip's frames (pre-strided clips are tiny)."""
+    render_frames, fps = read_frames_from_video(
+        simulation_dir / config.render_filename
+    )
+    segment_frames, _ = read_frames_from_video(
+        simulation_dir / config.segment_id_filename
+    )
+    num_frames = min(len(render_frames), len(segment_frames))
+    if len(render_frames) != len(segment_frames):
+        logging.warning(
+            "Render has %d frames, segment-id has %d; capping to %d.",
+            len(render_frames), len(segment_frames), num_frames,
+        )
+    label_maps = [
+        _labels_from_rgb(np.asarray(segment_frames[i]), palette)
+        for i in range(num_frames)
+    ]
+    tile_size = pipelines[MODEL_ORDER[0]].image_side_length
+    stride = tile_size // 2
+    # Reset the seam RNG per clip so seam phases are reproducible.
+    rng = np.random.RandomState(config.seed) if config.randomize_seams else None
+    output_frames: list[np.ndarray] = []
+    for frame_index in trange(num_frames, leave=False):
+        if rng is not None:
+            y_phase = int(rng.randint(0, stride))
+            x_phase = int(rng.randint(0, stride))
+        else:
+            y_phase = x_phase = 0
+        output_frames.append(
+            composite_bodypart_frame_tiled(
+                pipelines_by_model=pipelines,
+                frame=render_frames[frame_index],
+                label_map=label_maps[frame_index],
+                model_label_groups=model_label_groups,
+                patch_batch_size=config.patch_batch_size,
+                weight_type=config.weight_type,
+                feather_px=config.feather_px,
+                restrict_to_region=config.restrict_to_region,
+                y_phase=y_phase,
+                x_phase=x_phase,
+            )
+        )
+    return output_frames, fps
+
+
+def _discover_subsegments(
+    basedir: Path, render_filename: str, name_glob: str
+) -> list[Path]:
+    """Subsegment dirs under ``basedir`` holding a render video, restricted to
+    those whose top-level trial dir matches ``name_glob`` (shard by fly)."""
+    dirs = []
+    for render_path in sorted(basedir.rglob(render_filename)):
+        subsegment_dir = render_path.parent
+        top_level = subsegment_dir.relative_to(basedir).parts[0]
+        if fnmatch.fnmatch(top_level, name_glob):
+            dirs.append(subsegment_dir)
+    return dirs
+
+
 def main(config: Config) -> None:
-    render_path = config.simulation_dir / config.render_filename
-    segment_id_path = config.simulation_dir / config.segment_id_filename
-    for required in (render_path, segment_id_path):
-        if not required.is_file():
-            raise FileNotFoundError(f"Missing input video: {required}")
+    tree_mode = config.simulations_basedir is not None
+    if tree_mode == (config.simulation_dir is not None):
+        raise ValueError(
+            "Give EITHER --simulation-dir/--output-path (single clip) OR "
+            "--simulations-basedir/--output-basedir (tree), not both/neither."
+        )
+    if tree_mode and config.output_basedir is None:
+        raise ValueError("--simulations-basedir requires --output-basedir.")
+    if not tree_mode and config.output_path is None:
+        raise ValueError("--simulation-dir requires --output-path.")
 
     variants = _normalize_variants(config.model_checkpoints_json)
     if config.variant_index is not None:
@@ -225,64 +317,64 @@ def main(config: Config) -> None:
     model_label_groups = resolve_model_label_groups(CANONICAL_SEGMENTATION_LABELS)
     palette = build_label_palette(_MAX_LABEL + 1, seed=config.palette_seed)
 
-    render_frames, fps = read_frames_from_video(render_path)
-    segment_frames, _ = read_frames_from_video(segment_id_path)
-    num_frames = min(len(render_frames), len(segment_frames))
-    if len(render_frames) != len(segment_frames):
-        logging.warning(
-            "Render has %d frames, segment-id has %d; capping to %d.",
-            len(render_frames),
-            len(segment_frames),
-            num_frames,
-        )
-
-    # Label maps are variant-independent -- recover them once.
-    print("Recovering segmentation label maps...")
-    label_maps = [
-        _labels_from_rgb(np.asarray(segment_frames[frame_index]), palette)
-        for frame_index in range(num_frames)
-    ]
-
     import torch  # local: keep routing importable without the GPU stack.
 
-    config.output_path.parent.mkdir(parents=True, exist_ok=True)
-    for variant_index, checkpoint_by_model in selected:
-        print(f"=== variant {variant_index} ===")
-        pipelines = _load_pipelines(checkpoint_by_model, config.device)
-        tile_size = pipelines[MODEL_ORDER[0]].image_side_length
-        stride = tile_size // 2
-        # Reset the seam RNG per variant so phases match across variants.
-        rng = np.random.RandomState(config.seed) if config.randomize_seams else None
-
-        output_frames: list[np.ndarray] = []
-        for frame_index in trange(num_frames):
-            if rng is not None:
-                y_phase = int(rng.randint(0, stride))
-                x_phase = int(rng.randint(0, stride))
-            else:
-                y_phase = x_phase = 0
-            output_frames.append(
-                composite_bodypart_frame_tiled(
-                    pipelines_by_model=pipelines,
-                    frame=render_frames[frame_index],
-                    label_map=label_maps[frame_index],
-                    model_label_groups=model_label_groups,
-                    patch_batch_size=config.patch_batch_size,
-                    weight_type=config.weight_type,
-                    feather_px=config.feather_px,
-                    restrict_to_region=config.restrict_to_region,
-                    y_phase=y_phase,
-                    x_phase=x_phase,
+    if not tree_mode:
+        for required in (config.render_filename, config.segment_id_filename):
+            if not (config.simulation_dir / required).is_file():
+                raise FileNotFoundError(
+                    f"Missing input video: {config.simulation_dir / required}"
                 )
+        config.output_path.parent.mkdir(parents=True, exist_ok=True)
+        for variant_index, checkpoint_by_model in selected:
+            print(f"=== variant {variant_index} ===")
+            pipelines = _load_pipelines(checkpoint_by_model, config.device)
+            frames, fps = _composite_clip(
+                pipelines, config.simulation_dir, config, model_label_groups, palette
             )
+            out_path = _variant_output_path(
+                config.output_path, variant_index, len(variants)
+            )
+            write_frames_to_video(out_path, frames, fps=fps)
+            print(f"Wrote {len(frames)} frames to {out_path}")
+            del pipelines, frames
+            if config.device.startswith("cuda"):
+                torch.cuda.empty_cache()
+        return
 
-        out_path = _variant_output_path(
-            config.output_path, variant_index, len(variants)
+    # Tree mode: load each variant's generators once, loop over all subsegments.
+    subsegments = _discover_subsegments(
+        config.simulations_basedir, config.render_filename,
+        config.simulation_name_glob,
+    )
+    if not subsegments:
+        raise SystemExit(
+            f"No subsegments with {config.render_filename} under "
+            f"{config.simulations_basedir} matching {config.simulation_name_glob!r}."
         )
-        write_frames_to_video(out_path, output_frames, fps=fps)
-        print(f"Wrote {len(output_frames)} frames to {out_path}")
-
-        # Free this variant's generators before loading the next.
+    print(
+        f"{len(subsegments)} subsegment(s) matching "
+        f"{config.simulation_name_glob!r}."
+    )
+    for variant_index, checkpoint_by_model in selected:
+        print(f"=== variant {variant_index} ({len(subsegments)} clips) ===")
+        pipelines = _load_pipelines(checkpoint_by_model, config.device)
+        for subsegment_dir in subsegments:
+            relative = subsegment_dir.relative_to(config.simulations_basedir)
+            out_path = _variant_output_path(
+                config.output_basedir / relative / config.output_video_filename,
+                variant_index, len(variants),
+            )
+            if config.skip_existing and out_path.is_file():
+                print(f"  skip (exists): {out_path}")
+                continue
+            frames, fps = _composite_clip(
+                pipelines, subsegment_dir, config, model_label_groups, palette
+            )
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            write_frames_to_video(out_path, frames, fps=fps)
+            print(f"  wrote {len(frames)} frames -> {out_path}")
+            del frames
         del pipelines
         if config.device.startswith("cuda"):
             torch.cuda.empty_cache()
