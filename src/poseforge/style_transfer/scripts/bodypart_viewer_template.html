@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Per-body-part checkpoint selection</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.0/plotly.min.js"></script>
+<script src="selection_data.js"></script>
+<style>
+  :root {
+    --bg:#0f1116; --panel:#171a21; --ink:#e8eaed; --muted:#9aa0a6;
+    --line:#2a2f3a; --accent:#6ea8fe; --front:#e4572e; --good:#9ece6a;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink);
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif; }
+  header { padding:12px 18px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0 0 4px; font-size:16px; font-weight:600; }
+  header p { margin:0; color:var(--muted); font-size:12.5px; }
+  .controls { margin-top:8px; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  .controls label { font-size:12.5px; color:var(--muted); }
+  select, button { background:var(--panel); color:var(--ink); border:1px solid var(--line);
+    border-radius:6px; padding:5px 9px; font-size:12.5px; cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  main { display:grid; grid-template-columns:minmax(0,1.1fr) minmax(0,1fr); height:calc(100vh - 96px); }
+  @media (max-width:980px){ main{grid-template-columns:1fr;height:auto;} #plot{height:52vh;} }
+  #plot { width:100%; height:100%; }
+  #panel { border-left:1px solid var(--line); padding:14px 16px; overflow:auto; }
+  #caption { font-size:13.5px; line-height:1.5; margin:0 0 8px; }
+  #caption b { color:var(--accent); }
+  .metrics { color:var(--muted); font-size:12.5px; margin-top:3px; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:999px; background:#22303f;
+    color:var(--accent); font-size:11.5px; margin-left:6px; }
+  .pill.front { background:#3a241c; color:var(--front); }
+  #montage { width:100%; border:1px solid var(--line); border-radius:8px; background:#000;
+    display:none; margin-top:4px; }
+  .collabel { color:var(--muted); font-size:11.5px; margin:4px 0 0; }
+  .markrow { margin:12px 0 6px; display:flex; gap:10px; align-items:center; }
+  .markrow button.mark { border-color:var(--good); color:var(--good); font-weight:600; }
+  .chips { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+  .chip { background:#1d2630; border:1px solid var(--line); border-radius:999px;
+    padding:2px 9px; font-size:12px; display:flex; align-items:center; gap:6px; }
+  .chip b { color:var(--good); }
+  .chip span { color:var(--muted); cursor:pointer; }
+  .chip span:hover { color:var(--front); }
+  .warn { color:var(--front); font-size:12px; margin-top:4px; min-height:14px; }
+  textarea { width:100%; height:150px; background:#0b0d11; color:var(--ink);
+    border:1px solid var(--line); border-radius:6px; font-family:ui-monospace,Menlo,monospace;
+    font-size:11.5px; margin-top:8px; display:none; }
+  h3 { font-size:12.5px; color:var(--muted); margin:16px 0 4px; font-weight:600;
+    text-transform:uppercase; letter-spacing:.04em; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Per-body-part checkpoint selection &mdash; content vs realism</h1>
+  <p>Each point is one checkpoint. <b>Up</b> = higher silhouette IoU (content preserved);
+     <b>right</b> = lower KID (looks more real). Ringed points are the Pareto front.
+     Click a point to preview it, then <b>Mark</b> up to 4 variants per part and Export.</p>
+  <div class="controls">
+    <label>body part:
+      <select id="part"></select>
+    </label>
+    <label><input type="checkbox" id="front-only" /> Pareto front only</label>
+    <button id="export">Export selection</button>
+    <span id="exportnote" class="metrics"></span>
+  </div>
+</header>
+<main>
+  <div id="plot"></div>
+  <div id="panel">
+    <p id="caption" class="metrics">Click a point on the left&hellip;</p>
+    <img id="montage" alt="checkpoint preview" />
+    <p class="collabel">columns: stylized &middot; GT silhouette &middot; recovered silhouette &middot; real-B reference</p>
+    <div class="markrow">
+      <button class="mark" id="mark">★ Mark as variant</button>
+      <span class="metrics" id="markhint"></span>
+    </div>
+    <div class="warn" id="warn"></div>
+    <h3>Chosen variants (this part)</h3>
+    <div class="chips" id="chips"></div>
+    <textarea id="exportbox" readonly></textarea>
+  </div>
+</main>
+<script>
+(function () {
+  var DATA = window.SELECTION_DATA || {};
+  var PARTS = window.SELECTION_PARTS || Object.keys(DATA);
+  var MAX_VARIANTS = 4;
+  var LS_KEY = "bodypart_variant_selection";
+  var plotEl = document.getElementById("plot");
+  var current = null;        // currently clicked row
+  var marked = loadMarked(); // {part: [epoch, ...]}
+
+  function loadMarked() {
+    try { return JSON.parse(localStorage.getItem(LS_KEY)) || {}; }
+    catch (e) { return {}; }
+  }
+  function saveMarked() { localStorage.setItem(LS_KEY, JSON.stringify(marked)); }
+
+  // part selector
+  var partSel = document.getElementById("part");
+  PARTS.forEach(function (p) {
+    var o = document.createElement("option"); o.value = p; o.textContent = p;
+    partSel.appendChild(o);
+  });
+
+  function rowsForPart(part) {
+    var rows = (DATA[part] || []).slice();
+    if (document.getElementById("front-only").checked)
+      rows = rows.filter(function (d) { return d.pareto; });
+    return rows;
+  }
+
+  function buildTraces(part) {
+    var rows = rowsForPart(part);
+    var front = rows.filter(function (d) { return d.pareto; })
+                    .sort(function (a, b) { return a.kid_mean - b.kid_mean; });
+    var text = function (d) {
+      return "<b>epoch " + d.epoch + "</b>" + (d.pareto ? " &middot; front" : "") +
+             "<br>IoU " + d.iou.toFixed(3) + " &middot; dice " + d.dice.toFixed(3) +
+             "<br>KID " + d.kid_mean.toFixed(4);
+    };
+    var all = {
+      type:"scatter", mode:"markers", name:"checkpoints",
+      x: rows.map(function (d){return d.kid_mean;}),
+      y: rows.map(function (d){return d.iou;}),
+      marker:{ size:10, color:"#b8bfc9", line:{width:.5,color:"#0f1116"} },
+      customdata: rows, text: rows.map(text), hovertemplate:"%{text}<extra></extra>"
+    };
+    var frontTrace = {
+      type:"scatter", mode:"lines+markers", name:"Pareto front",
+      x: front.map(function (d){return d.kid_mean;}),
+      y: front.map(function (d){return d.iou;}),
+      line:{ color:"#5b8def", width:1.3 },
+      marker:{ size:15, color:"rgba(0,0,0,0)", line:{width:2,color:"#2b5fcc"} },
+      customdata: front, text: front.map(text), hovertemplate:"%{text}<extra></extra>"
+    };
+    var chosen = markedRows(part);
+    var chosenTrace = {
+      type:"scatter", mode:"markers", name:"chosen",
+      x: chosen.map(function (d){return d.kid_mean;}),
+      y: chosen.map(function (d){return d.iou;}),
+      marker:{ size:16, symbol:"star", color:"#e4572e" },
+      customdata: chosen, text: chosen.map(text), hovertemplate:"%{text}<extra></extra>"
+    };
+    return [all, frontTrace, chosenTrace];
+  }
+
+  function layout() {
+    return {
+      paper_bgcolor:"#0f1116", plot_bgcolor:"#0f1116",
+      font:{ color:"#e8eaed", size:12 }, margin:{ l:58, r:14, t:10, b:50 },
+      xaxis:{ title:"KID (realism) — right = better", gridcolor:"#2a2f3a",
+              zeroline:false, autorange:"reversed" },
+      yaxis:{ title:"silhouette IoU (content) — up = better", gridcolor:"#2a2f3a", zeroline:false },
+      legend:{ font:{size:10}, bgcolor:"rgba(0,0,0,0)", orientation:"h", y:1.08 },
+      hoverlabel:{ bgcolor:"#171a21", bordercolor:"#2a2f3a" }
+    };
+  }
+
+  function render() {
+    var part = partSel.value;
+    Plotly.react(plotEl, buildTraces(part), layout(), {responsive:true, displayModeBar:false});
+    plotEl.removeAllListeners && plotEl.removeAllListeners("plotly_click");
+    plotEl.on("plotly_click", function (ev) {
+      if (ev.points && ev.points.length) select(ev.points[0].customdata);
+    });
+    renderChips();
+  }
+
+  function markedRows(part) {
+    var eps = marked[part] || [];
+    return (DATA[part] || []).filter(function (d) { return eps.indexOf(d.epoch) >= 0; });
+  }
+
+  function select(d) {
+    current = d;
+    var cap = document.getElementById("caption");
+    cap.innerHTML =
+      "<b>" + partSel.value + "</b> &middot; epoch " + d.epoch +
+      (d.pareto ? "<span class='pill front'>front</span>" : "") +
+      "<div class='metrics'>IoU " + d.iou.toFixed(3) + " &middot; dice " + d.dice.toFixed(3) +
+      " &middot; KID " + d.kid_mean.toFixed(4) + "</div>";
+    var img = document.getElementById("montage");
+    img.src = d.thumb; img.style.display = "block";
+    updateMarkHint();
+  }
+
+  function updateMarkHint() {
+    var hint = document.getElementById("markhint");
+    if (!current) { hint.textContent = ""; return; }
+    var eps = marked[partSel.value] || [];
+    hint.textContent = eps.indexOf(current.epoch) >= 0
+      ? "epoch " + current.epoch + " is marked (click to unmark)"
+      : (eps.length + "/" + MAX_VARIANTS + " marked for " + partSel.value);
+  }
+
+  document.getElementById("mark").addEventListener("click", function () {
+    if (!current) return;
+    var part = partSel.value;
+    var eps = marked[part] = marked[part] || [];
+    var warn = document.getElementById("warn");
+    var i = eps.indexOf(current.epoch);
+    if (i >= 0) { eps.splice(i, 1); warn.textContent = ""; }
+    else if (eps.length >= MAX_VARIANTS) {
+      warn.textContent = "Already " + MAX_VARIANTS + " variants for " + part +
+        " — unmark one first.";
+    } else { eps.push(current.epoch); eps.sort(function(a,b){return a-b;}); warn.textContent=""; }
+    saveMarked(); updateMarkHint(); renderChips();
+    Plotly.react(plotEl, buildTraces(part), layout(), {responsive:true, displayModeBar:false});
+  });
+
+  function renderChips() {
+    var part = partSel.value;
+    var chips = document.getElementById("chips");
+    var rows = markedRows(part);
+    chips.innerHTML = "";
+    if (!rows.length) { chips.innerHTML = "<span class='metrics'>none yet</span>"; }
+    rows.forEach(function (d) {
+      var c = document.createElement("div"); c.className = "chip";
+      c.innerHTML = "<b>e" + d.epoch + "</b> <span title='remove'>&times;</span>" +
+        "<span class='metrics' style='cursor:default'>IoU " + d.iou.toFixed(2) +
+        " / KID " + d.kid_mean.toFixed(3) + "</span>";
+      c.querySelector("span").addEventListener("click", function () {
+        var eps = marked[part]; eps.splice(eps.indexOf(d.epoch), 1);
+        saveMarked(); renderChips(); updateMarkHint();
+        Plotly.react(plotEl, buildTraces(part), layout(), {responsive:true, displayModeBar:false});
+      });
+      chips.appendChild(c);
+    });
+  }
+
+  document.getElementById("export").addEventListener("click", function () {
+    var out = {};
+    PARTS.forEach(function (part) {
+      var rows = markedRows(part).sort(function(a,b){return a.kid_mean-b.kid_mean;});
+      if (rows.length) out[part] = rows.map(function (d) {
+        return { epoch:d.epoch, iou:d.iou, kid_mean:d.kid_mean,
+                 checkpoint_path:d.checkpoint_path };
+      });
+    });
+    var box = document.getElementById("exportbox");
+    box.value = JSON.stringify(out, null, 2); box.style.display = "block";
+    var n = Object.keys(out).reduce(function (s,k){return s+out[k].length;}, 0);
+    document.getElementById("exportnote").textContent = n + " variants across "
+      + Object.keys(out).length + " parts (copied)";
+    box.select();
+    try { document.execCommand("copy"); navigator.clipboard &&
+          navigator.clipboard.writeText(box.value); } catch (e) {}
+  });
+
+  partSel.addEventListener("change", function () {
+    current = null; document.getElementById("montage").style.display = "none";
+    document.getElementById("caption").innerHTML =
+      "<span class='metrics'>Click a point on the left&hellip;</span>";
+    document.getElementById("warn").textContent = "";
+    render(); updateMarkHint();
+  });
+  document.getElementById("front-only").addEventListener("change", render);
+
+  render();
+})();
+</script>
+</body>
+</html>

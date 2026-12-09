@@ -106,6 +106,14 @@ class Config:
     # Optional local Inception-v3 weights (for offline nodes).
     inception_weights: Path | None = None
 
+    # Save one small preview montage per checkpoint (viewer_thumbs/<part>/
+    # <part>_epoch<e>.jpg), consumed by build_bodypart_selection_viewer.py to make
+    # the interactive Pareto viewer. Nearly free -- the crops are already stylized.
+    save_viewer_thumbs: bool = True
+    # Examples per preview montage, and the downscaled cell size (px).
+    viewer_thumb_examples: int = 6
+    viewer_thumb_cell: int = 140
+
 
 def _find_part_runs(checkpoints_basedir: Path, part: str) -> list[Path]:
     """Run directories whose name marks them as this part's model."""
@@ -222,6 +230,43 @@ def _write_best_montages(
         for i in range(count)
     ]
     Image.fromarray(_montage(real_rows)).save(output_dir / f"{tag}_vs_real.png")
+
+
+def _write_checkpoint_thumb(
+    crops: list[EvalCrop],
+    stylized: np.ndarray,
+    predicted_masks: list[np.ndarray],
+    output_path: Path,
+    num_examples: int,
+    cell: int,
+    jpeg_quality: int = 82,
+) -> None:
+    """Small per-checkpoint JPEG montage for the interactive viewer.
+
+    Rows are a FIXED set of crops (same stems for every checkpoint of a part, so
+    clicking around the Pareto compares identical frames). Columns per row:
+    stylized | ground-truth silhouette | recovered silhouette | real-B reference.
+    """
+    from PIL import Image
+
+    def _cell(image: np.ndarray) -> np.ndarray:
+        rgb = _as_rgb(image)
+        return np.asarray(
+            Image.fromarray(rgb).resize((cell, cell), Image.BILINEAR)
+        )
+
+    count = min(num_examples, len(crops))
+    rows = [
+        [
+            _cell(stylized[i]),
+            _cell(crops[i].ground_truth_silhouette),
+            _cell(predicted_masks[i]),
+            _cell(crops[i].real_reference_crop),
+        ]
+        for i in range(count)
+    ]
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(_montage(rows)).save(output_path, quality=jpeg_quality)
 
 
 def _score_checkpoint(
@@ -406,6 +451,16 @@ def main(config: Config) -> None:
                 }
                 part_rows.append(row)
                 all_rows.append(row)
+                if config.save_viewer_thumbs:
+                    _write_checkpoint_thumb(
+                        crops,
+                        stylized,
+                        predicted_masks,
+                        config.output_dir / "viewer_thumbs" / part
+                        / f"{part}_epoch{epoch:03d}.jpg",
+                        config.viewer_thumb_examples,
+                        config.viewer_thumb_cell,
+                    )
                 # Keep the per-checkpoint masks only transiently for the best
                 # montage; store on the row for the winner pass below.
                 row["_stylized"] = stylized
