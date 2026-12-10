@@ -239,13 +239,16 @@ def predict_full_keypoints(
     excluded_keypoint_indices: tuple[int, ...],
     total_keypoints: int,
     batch_size: int,
-) -> np.ndarray:
-    """Run inference and return predictions as ``(N, total_keypoints, 2)``.
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run inference and return ``(predictions, confidences)``.
 
-    Predictions are scaled back to each frame's full resolution, and re-expanded
-    from the checkpoint's kept-keypoint subset to the full canonical layout
-    (excluded keypoints are left as NaN), so the result aligns with the labels
-    by index.
+    ``predictions`` has shape ``(N, total_keypoints, 2)`` and ``confidences``
+    has shape ``(N, total_keypoints)``. Predictions are scaled back to each
+    frame's full resolution, and both arrays are re-expanded from the
+    checkpoint's kept-keypoint subset to the full canonical layout (excluded
+    keypoints are left as NaN), so the result aligns with the labels by index.
+    The confidence is the model's per-keypoint ``conf_xy`` output; it is left as
+    NaN for any checkpoint whose model does not expose that head.
     """
     target_height, target_width = image_size  # data config stores (height, width)
     kept_indices = [
@@ -256,6 +259,7 @@ def predict_full_keypoints(
 
     num_frames = len(frames_rgb)
     full_predictions = np.full((num_frames, total_keypoints, 2), np.nan, dtype=float)
+    full_confidences = np.full((num_frames, total_keypoints), np.nan, dtype=float)
 
     for start in range(0, num_frames, batch_size):
         chunk = frames_rgb[start : start + batch_size]
@@ -276,6 +280,17 @@ def predict_full_keypoints(
                 f"config implies {len(kept_indices)} kept of {total_keypoints}."
             )
 
+        # Per-keypoint confidence (``conf_xy``) is optional: fall back to NaN when
+        # a checkpoint's model does not expose the head.
+        confidence_tensor = prediction.get("conf_xy")
+        if confidence_tensor is None:
+            predicted_confidence = None
+        else:
+            predicted_confidence = (
+                np.asarray(confidence_tensor.cpu().numpy())
+                .reshape(len(original_sizes), -1)
+            )  # (N, n_kept)
+
         for local_index, (original_width, original_height) in enumerate(
             original_sizes
         ):
@@ -289,7 +304,11 @@ def predict_full_keypoints(
                 full_predictions[frame_index, canonical_index, 1] = (
                     predicted_xy[local_index, kept_position, 1] * scale_y
                 )
-    return full_predictions
+                if predicted_confidence is not None:
+                    full_confidences[frame_index, canonical_index] = (
+                        predicted_confidence[local_index, kept_position]
+                    )
+    return full_predictions, full_confidences
 
 
 # ---------------------------------------------------------------------------
@@ -333,7 +352,7 @@ def write_comparison_csv(
 ) -> None:
     fieldnames = (
         ["rank", "label", "checkpoint", "n_predicted_keypoints", "n_scored"]
-        + ["median_error_px", "mean_error_px"]
+        + ["median_error_px", "mean_error_px", "mean_confidence"]
         + [f"pck@{threshold:g}px" for threshold in pck_thresholds]
     )
     with open(output_dir / "comparison.csv", "w", newline="") as handle:
@@ -556,6 +575,7 @@ def main() -> None:
     logger.info("Evaluating %d checkpoints.", len(checkpoints))
 
     all_predictions: list[np.ndarray] = []
+    all_confidences: list[np.ndarray] = []
     all_labels: list[str] = []
     kept_sets: list[set[int]] = []
     n_predicted: list[int] = []
@@ -569,7 +589,7 @@ def main() -> None:
             pipeline, image_size = _load_pipeline(
                 model_dir, checkpoint, arguments.device
             )
-            predictions = predict_full_keypoints(
+            predictions, confidences = predict_full_keypoints(
                 pipeline,
                 image_size,
                 frames_rgb,
@@ -588,6 +608,7 @@ def main() -> None:
             if "cuda" in str(arguments.device):
                 torch.cuda.empty_cache()
         all_predictions.append(predictions)
+        all_confidences.append(confidences)
         all_labels.append(checkpoint_label(checkpoint))
         kept = set(range(total_keypoints)) - set(excluded)
         kept_sets.append(kept)
@@ -633,11 +654,19 @@ def main() -> None:
             if column.size:
                 per_keypoint_median[index, keypoint_index] = np.median(column)
         summary = summarise(error, arguments.pck_thresholds)
+        # Mean model confidence over the keypoints that were scored (NaN when the
+        # checkpoint's model has no confidence head, so nothing was captured).
+        scored_confidence = all_confidences[index][scoreable]
+        scored_confidence = scored_confidence[~np.isnan(scored_confidence)]
+        mean_confidence = (
+            float(np.mean(scored_confidence)) if scored_confidence.size else float("nan")
+        )
         rows.append(
             {
                 "label": all_labels[index],
                 "checkpoint": str(checkpoints[index]),
                 "n_predicted_keypoints": n_predicted[index],
+                "mean_confidence": mean_confidence,
                 **summary,
             }
         )
@@ -687,6 +716,7 @@ def main() -> None:
         ground_truth=ground_truth,
         visible=visible,
         predictions=np.stack(all_predictions, axis=0),
+        confidences=np.stack(all_confidences, axis=0),
     )
     logger.info("Wrote %s", output_dir / "predictions.npz")
 
