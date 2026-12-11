@@ -9,10 +9,12 @@
 #   * legs_femurtibia / legs_tibiatarsus: --joint_crop centers each crop on a LEG
 #     JOINT keypoint (femur-tibia or tibia-tarsus), picking one of the 6 legs at
 #     random per sample. The whole-legs mask (trainA_legs_mask) is still loaded as
-#     the A silhouette.
+#     the A silhouette. Their domain-B crop is SNAPPED to the nearest real leg
+#     pixel (--real_leg_snap): a mirrored window lands on a real leg only ~10% of
+#     the time (mostly background or body), which rewarded erasing legs.
 # Either way a small jitter (+/-15px) plus a +/-10 deg in-plane rotation
 # (--crop_rotation_deg) are applied for augmentation, and the SAME window is
-# mirrored onto domain B. No curriculum -- consistent framing from epoch 0.
+# mirrored onto domain B (leg models: snapped to a real leg). No curriculum -- consistent framing from epoch 0.
 # ~1 day budget each.
 #
 # PREREQUISITES:
@@ -23,6 +25,11 @@
 #     keys rel_paths / xy / segment_names, as written by
 #     src/poseforge/style_transfer/scripts/extract_dataset_bodypart.py). The
 #     frame rel_paths must match this dataset's trainA/testA image paths.
+#   * joint-leg models ONLY: domain-B whole-fly silhouettes at <dataroot>/trainB_mask/
+#     (sbatch ../mask_prep/extract_domain_b_masks.run) for --real_leg_snap, then the
+#     precomputed leg-position maps at <dataroot>/trainB_leg_position/
+#     (sbatch ../mask_prep/extract_real_leg_position_maps.run). Without the maps the
+#     run still works but finds the legs on the fly (~2x slower data loading).
 
 #SBATCH --job-name cut_bodypart
 #SBATCH --nodes 1
@@ -44,12 +51,17 @@ JOINT_ARGS=()
 case "$PART" in
   head|thorax|abdomen|wings)
     PART_MASK_DIRNAME="trainA_${PART}_mask" ;;
+  # Each leg model snaps the real crop to its own stretch of the visible leg,
+  # body (0) -> tip (1). On labelled real frames femur-tibia joints sit at a
+  # median 0.18 and tibia-tarsus at 0.32, so the boundary is set at 0.25.
   legs_femurtibia)
     PART_MASK_DIRNAME="trainA_legs_mask"
-    JOINT_ARGS=(--joint_crop --joint_name femur_tibia) ;;
+    JOINT_ARGS=(--joint_crop --joint_name femur_tibia --real_leg_snap --real_leg_body_opening_radius 20 --real_leg_minimum_piece_area 300
+                --real_leg_band_start 0.0 --real_leg_band_end 0.25) ;;
   legs_tibiatarsus)
     PART_MASK_DIRNAME="trainA_legs_mask"
-    JOINT_ARGS=(--joint_crop --joint_name tibia_tarsus) ;;
+    JOINT_ARGS=(--joint_crop --joint_name tibia_tarsus --real_leg_snap --real_leg_body_opening_radius 20 --real_leg_minimum_piece_area 300
+                --real_leg_band_start 0.25 --real_leg_band_end 0.5) ;;
   *)
     echo "unknown part '$PART' (expected head|thorax|abdomen|wings|legs_femurtibia|legs_tibiatarsus)" >&2
     exit 1 ;;
@@ -121,7 +133,7 @@ export WANDB_DIR
 cd "$PROJECT_ROOT"
 echo "ARM: body part '$PART'  (mask=$PART_MASK_DIRNAME, jitter +/-${BODYPART_CROP_JITTER}px,"
 echo "     rotation +/-${CROP_ROTATION_DEG}deg, joint_args='${JOINT_ARGS[*]:-none}',"
-echo "     B mirrors the A window, no curriculum, batch=$BATCH_SIZE)"
+echo "     B mirrors the A window (leg models: snapped to a real leg), no curriculum, batch=$BATCH_SIZE)"
 echo "Training starting at $(date)"
 
 python -u "$TRAINING_SCRIPT_PATH" \

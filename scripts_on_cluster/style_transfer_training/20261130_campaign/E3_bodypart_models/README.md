@@ -63,6 +63,42 @@ Each sample picks one of the 6 legs at random. These two models still load
 `trainA_legs_mask` as the A silhouette, but the crop **center** comes from the
 keypoint, not the mask.
 
+**Real-domain crop placement (`--real_leg_snap`).** The other four models mirror
+the A window onto B, which works because the real head/thorax/abdomen/wings sit
+in a fixed place on the centered fly. Real legs do not: on 10 hand-labelled
+real frames, a mirrored leg-joint center landed on a real leg only ~10–12% of
+the time (~55% background, ~33% body), so the discriminator mostly compared a
+simulated leg with real background — which rewards erasing legs (the black gaps
+in generated legs). The two leg models therefore snap the B crop center to the
+nearest **real leg pixel**: the B whole-fly silhouette (`trainB_mask/`) is opened
+with a 20 px disk to get the body, legs = silhouette − body, and leg pieces under
+300 px (slivers along the body outline) are dropped. Snapping also brings the
+center closer to a real joint of the right type (median distance to the nearest
+real joint: femur–tibia 40 → 27 px, tibia–tarsus 68 → 44 px).
+
+Each leg model also snaps only to **its own stretch of the leg**
+(`--real_leg_band_start/end`), measured as a relative position along the visible
+leg from the body (0) to the tip (1), following the leg's path rather than a
+straight line. On the labelled frames femur–tibia joints sit at a median 0.18 and
+tibia–tarsus at 0.32, so femur–tibia uses 0–0.25 and tibia–tarsus 0.25–0.5.
+This helps tibia–tarsus (median 44 → 36 px; centre nearer a tibia–tarsus than a
+femur–tibia joint 54% → 68%) and leaves femur–tibia unchanged. The bands were set
+on the same 10 frames, so these numbers are optimistic. Needs `trainB_mask/`
+(`sbatch ../mask_prep/extract_domain_b_masks.run`), then the precomputed
+leg-position maps:
+
+```bash
+sbatch ../mask_prep/extract_real_leg_position_maps.run
+```
+
+This writes `trainB_leg_position/` (one PNG per real image: 0 = not leg,
+1–255 = position body → tip) in a few minutes on CPU. Finding the legs during
+training instead costs ~35 ms per sample, ~65 ms with a band, which roughly
+doubles data loading and can starve the GPU at batch 16. The dataloader uses the
+maps automatically when the folder exists, and refuses maps made with a
+different body radius or minimum piece size than the run. Check
+`trainB_leg_position/_previews/` (blue = near the body, red = tip) before training.
+
 ### Extra prerequisite for the two leg models — keypoint NPZ
 
 `--joint_crop` reads leg-segment endpoints from a keypoint annotation NPZ:

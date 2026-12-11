@@ -1,0 +1,54 @@
+#!/bin/bash -l
+
+# CPU job: precompute domain-B (real Spotlight) leg-position maps for trainB and
+# testB, so the E3 leg-joint models (--real_leg_snap) read them instead of
+# finding the real legs on every training sample (~35-65 ms each).
+# Each map: 0 = not leg, 1..255 = position along the leg, body -> tip.
+#
+# PREREQUISITE: domain-B silhouettes (sbatch extract_domain_b_masks.run).
+# The two settings below must equal the E3 leg runs' --real_leg_body_opening_radius
+# and --real_leg_minimum_piece_area; the dataloader refuses mismatched maps.
+
+#SBATCH --job-name st_real_leg_position
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 10
+#SBATCH --mem 32GB
+#SBATCH --time 2:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_training/20261130_campaign/mask_prep/output_%x_%j.log
+
+set -euo pipefail
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+
+PROJECT_ROOT="/home/$USER/poseforge"
+cd "$PROJECT_ROOT"
+
+# Must match the E3 DATASET_PATH.
+DATASET_DIR="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
+BODY_OPENING_RADIUS=20
+MINIMUM_PIECE_AREA=300
+NUM_WORKERS=$SLURM_CPUS_PER_TASK
+
+echo "Extracting real leg-position maps at $(date) for $DATASET_DIR"
+
+for SPLIT in trainB testB; do
+    if [ ! -d "$DATASET_DIR/${SPLIT}_mask" ]; then
+        echo "skipping $SPLIT: no ${SPLIT}_mask/ (run extract_domain_b_masks.run first)"
+        continue
+    fi
+    echo "=== $SPLIT ==="
+    python -u -m poseforge.style_transfer.scripts.extract_real_leg_position_maps \
+        --mask-dir   "$DATASET_DIR/${SPLIT}_mask" \
+        --output-dir "$DATASET_DIR/${SPLIT}_leg_position" \
+        --body-opening-radius "$BODY_OPENING_RADIUS" \
+        --minimum-piece-area "$MINIMUM_PIECE_AREA" \
+        --num-workers "$NUM_WORKERS"
+done
+
+echo "Done at $(date). Check ${DATASET_DIR}/trainB_leg_position/_previews/ (blue = near the body, red = tip)."
