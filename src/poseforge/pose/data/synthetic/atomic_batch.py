@@ -43,6 +43,9 @@ class AtomicBatchDataset(Dataset):
         crop_border_exclude: int = 0,
         crop_mode: str = "random",
         dust_augmentation_config=None,
+        extra_label_keys: list[str] | None = None,
+        global_id_lookup: dict[str, int] | None = None,
+        global_id_base: Path | None = None,
     ):
         # Find all .h5 and .mp4 files in the provided directories
         all_h5_files = set()
@@ -109,6 +112,18 @@ class AtomicBatchDataset(Dataset):
             self.label_keys.append("body_seg_maps")
         if load_prev_body_segment_maps:
             self.label_keys.append("body_seg_maps_prev")
+        # Arbitrary extra per-frame datasets to pull from the labels h5 (e.g. the
+        # real stream's shape_match_synthetic_index / shape_match_similarity).
+        if extra_label_keys is not None:
+            self.label_keys.extend(extra_label_keys)
+
+        # When set, emit a per-frame ``shape_bank_global_id`` in sim_data: the row
+        # of this frame in the synthetic shape-descriptor bank (Stage A). The
+        # lookup maps an atomic batch's path (relative to global_id_base, matching
+        # the keys written by extract_synthetic_descriptors.py) to the global id of
+        # its first frame; ids within a batch are contiguous in file frame order.
+        self.global_id_lookup = global_id_lookup
+        self.global_id_base = global_id_base
 
         # Optional live dust / wall augmentation, applied to the full-frame
         # frames inside the worker before any crop (so dust lands at the native
@@ -228,6 +243,24 @@ class AtomicBatchDataset(Dataset):
 
         # Load labels data
         sim_data = self.load_atomic_batch_sim_data(h5_path, self.label_keys)
+
+        # Attach the synthetic bank global id per frame (contiguous from the
+        # batch's first id, in file frame order). Sliced with the rest of
+        # sim_data by the n_samples crop below.
+        if self.global_id_lookup is not None:
+            relative_key = str(h5_path.relative_to(self.global_id_base))
+            if relative_key not in self.global_id_lookup:
+                raise KeyError(
+                    f"Atomic batch {relative_key} is not in the synthetic bank "
+                    "global-id lookup; check that global_id_base matches the "
+                    "Stage A --input-basedir."
+                )
+            first_global_id = self.global_id_lookup[relative_key]
+            n_frames_in_file = frames.shape[1]
+            sim_data = dict(sim_data)
+            sim_data["shape_bank_global_id"] = torch.arange(
+                first_global_id, first_global_id + n_frames_in_file, dtype=torch.float32
+            )
 
         # Crop trailing frames if the on-disk atomic batch contains more than
         # the loader was configured to consume. Without this, the dataloader
@@ -713,6 +746,9 @@ def init_atomic_dataset_and_dataloader(
     crop_border_exclude: int = 0,
     crop_mode: str = "random",
     dust_augmentation_config=None,
+    extra_label_keys: list[str] | None = None,
+    global_id_lookup: dict[str, int] | None = None,
+    global_id_base: Path | None = None,
 ):
     """
     Initializes an AtomicBatchDataset and a corresponding DataLoader for
@@ -774,6 +810,9 @@ def init_atomic_dataset_and_dataloader(
         crop_border_exclude=crop_border_exclude,
         crop_mode=crop_mode,
         dust_augmentation_config=dust_augmentation_config,
+        extra_label_keys=extra_label_keys,
+        global_id_lookup=global_id_lookup,
+        global_id_base=global_id_base,
     )
 
     # Check if batch size is valid

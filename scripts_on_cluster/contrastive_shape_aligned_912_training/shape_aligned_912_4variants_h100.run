@@ -1,0 +1,89 @@
+#!/bin/bash -l
+
+# Contrastive pretraining (full 912 frames, top-4 variants) WITH the cross-domain
+# shape-alignment term: real frames (packed by pack_real_atomic_batches.py) are
+# pulled toward their shape-matched synthetic frames via a momentum feature bank.
+# InfoNCE stays the dominant objective; the alignment weight is small.
+#
+# Prerequisites (run first): Stage A + Stage B in
+# scripts_on_cluster/shape_cross_domain, producing the synthetic bank and the
+# real atomic batches under $shape_dir below.
+
+#SBATCH --job-name shapealign912_4var_h100
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/contrastive_shape_aligned_912_training/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+# ffmpeg pipe fds accumulate across persistent workers; raise the limits.
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+cd $HOME/poseforge
+echo "Training starting at $(date)"
+
+trial_name="$SLURM_JOB_NAME"
+
+# ---- EDIT: the E3 synthetic atomic batches (same path used as Stage A --input-basedir) ----
+atomic_base="/work/upramdya/stimpfli/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/strided_x20"   # TODO: confirm once E3 atomic batches are generated
+# -----------------------------------------------------------------------------------------
+
+# Offline shape-matching outputs (Stage A + Stage B)
+shape_dir="/work/upramdya/stimpfli/poseforge/style_transfer/shape_cross_domain"
+out_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_shape_aligned_20261125/$trial_name"
+
+# Hold out one trial for validation; train on all the others (synthetic stream).
+val_trial="BO_Gal4_fly1_trial002"
+train_dirs=()
+for d in "$atomic_base"/*/; do
+    d="${d%/}"
+    if [ "$(basename "$d")" != "$val_trial" ]; then
+        train_dirs+=("$d")
+    fi
+done
+echo "Train trials: ${#train_dirs[@]}; val trial: $val_trial"
+
+python -u src/poseforge/pose/contrast/scripts/run_shape_aligned_pretraining.py \
+    --n-epochs 10 \
+    --seed 42 \
+    --model-architecture-config.projection-head-hidden-dim 512 \
+    --model-architecture-config.projection-head-output-dim 256 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --loss-config.info-nce-temperature 0.1 \
+    --training-data-config.train-data-dirs "${train_dirs[@]}" \
+    --training-data-config.val-data-dirs "$atomic_base/$val_trial" \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 4 \
+    --training-data-config.train-batch-size 96 \
+    --training-data-config.val-batch-size 96 \
+    --training-data-config.image-size 912 912 \
+    --training-data-config.n-workers 4 \
+    --optimizer-config.adam-lr 3e-5 \
+    --optimizer-config.adam-weight-decay 1e-4 \
+    --shape-alignment-config.real-data-dirs "$shape_dir/real_atomic_batches" \
+    --shape-alignment-config.synthetic-bank-path "$shape_dir/synthetic_bank/synthetic_descriptor_bank.npz" \
+    --shape-alignment-config.synthetic-global-id-lookup-path "$shape_dir/synthetic_bank/synthetic_global_id_lookup.json" \
+    --shape-alignment-config.synthetic-bank-base "$atomic_base" \
+    --shape-alignment-config.real-batch-size 32 \
+    --shape-alignment-config.weight 0.1 \
+    --shape-alignment-config.bank-momentum 0.9 \
+    --shape-alignment-config.min-match-similarity 0.25 \
+    --shape-alignment-config.similarity-temperature 0.1 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 500 \
+    --training-artifacts-config.validation-interval 200 \
+    --training-artifacts-config.n-batches-per-validation 100
+
+echo "Training ends at $(date)"

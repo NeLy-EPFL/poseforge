@@ -71,6 +71,40 @@ class TrainingDataConfig(SerializableDataClass):
 
 
 @dataclass(frozen=True)
+class CrossDomainAlignmentConfig(SerializableDataClass):
+    """Shape-weighted synthetic->real feature alignment (see
+    poseforge.pose.contrast.shape_alignment). A soft, secondary term that nudges
+    the encoder toward domain invariance; keep ``weight`` small so the InfoNCE
+    objective stays dominant. Pass this to pretrain to enable the real stream;
+    leave it None for ordinary (synthetic-only) contrastive training."""
+
+    # Directories (recursively) holding the real atomic batches packed by
+    # pack_real_atomic_batches.py (real frames + shape_match_* in the labels h5).
+    real_data_dirs: list[str]
+    # synthetic_descriptor_bank.npz from extract_synthetic_descriptors.py; its row
+    # count sets the feature-bank size and defines the global ids.
+    synthetic_bank_path: str
+    # synthetic_global_id_lookup.json alongside the bank (atomic-batch rel path ->
+    # first global id).
+    synthetic_global_id_lookup_path: str
+    # Root the synthetic bank was built from (Stage A --input-basedir); synthetic
+    # atomic-batch paths are resolved relative to it to recover their global ids.
+    synthetic_bank_base: str
+    # Real atomic batches consumed per step (one real forward per training step).
+    real_batch_size: int = 32
+    # Loss multiplier (lambda): keep small so alignment regularizes, not dominates.
+    weight: float = 0.1
+    # EMA momentum for synthetic feature-bank updates.
+    bank_momentum: float = 0.9
+    # Shape-match cosine below this is treated as no match (weight 0).
+    min_match_similarity: float = 0.25
+    # Temperature of the softmax over the k match similarities -> target weights.
+    similarity_temperature: float = 0.1
+    # Real frames whose matches are all weak/stale contribute nothing.
+    min_real_weight_sum: float = 1e-3
+
+
+@dataclass(frozen=True)
 class OptimizerConfig(SerializableDataClass):
     # Learning rate for Adam optimizer
     adam_lr: float = 3e-4

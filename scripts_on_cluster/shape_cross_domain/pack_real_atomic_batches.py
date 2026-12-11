@@ -120,10 +120,17 @@ def pack_real_atomic_batches(
     output_base.mkdir(parents=True, exist_ok=True)
     bank_name = Path(synthetic_bank_path).name
 
-    n_batches = (len(pairs) + n_frames_per_batch - 1) // n_frames_per_batch
+    # Only write full batches: the contrastive loader requires exactly
+    # atomic_batch_n_samples frames per atomic batch, so a short trailing batch
+    # would be unreadable. Dropping the remainder loses < n_frames_per_batch real
+    # frames, negligible at scale.
+    n_batches = len(pairs) // n_frames_per_batch
+    remainder = len(pairs) - n_batches * n_frames_per_batch
+    if remainder:
+        logging.info("Dropping %d trailing real frames (partial batch).", remainder)
     for batch_index in range(n_batches):
         start = batch_index * n_frames_per_batch
-        end = min(start + n_frames_per_batch, len(pairs))
+        end = start + n_frames_per_batch
         batch_pairs = pairs[start:end]
 
         frames = np.zeros((len(batch_pairs), 3, TARGET_SIZE, TARGET_SIZE), np.float32)

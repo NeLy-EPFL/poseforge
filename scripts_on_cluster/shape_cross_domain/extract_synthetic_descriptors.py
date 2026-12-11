@@ -96,9 +96,24 @@ def extract_synthetic_descriptors(
         frame_index=frame_index,
         config_json=json.dumps(asdict(config)),
     )
+
+    # Lookup consumed at training time to key the momentum feature bank: maps each
+    # atomic batch's path (relative to input_base) to the global id (bank row) of
+    # its first frame. Frames within a batch are contiguous in file frame order.
+    first_global_id = np.concatenate([[0], np.cumsum(
+        [batch.shape[0] for batch in per_batch_descriptors]
+    )[:-1]]).astype(int)
+    global_id_lookup = {
+        str(h5_path.relative_to(input_base)): int(first_id)
+        for h5_path, first_id in zip(h5_paths, first_global_id)
+    }
+    lookup_path = output_base / "synthetic_global_id_lookup.json"
+    lookup_path.write_text(json.dumps(global_id_lookup, indent=0) + "\n")
+
     logging.info(
-        "Wrote %d descriptors (dim %d) from %d atomic batches to %s",
-        descriptors.shape[0], descriptors.shape[1], len(h5_paths), bank_path,
+        "Wrote %d descriptors (dim %d) from %d atomic batches to %s (+ %s)",
+        descriptors.shape[0], descriptors.shape[1], len(h5_paths),
+        bank_path.name, lookup_path.name,
     )
 
 

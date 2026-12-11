@@ -168,13 +168,31 @@ for step_idx, (atomic_batches, synthetic_sim_data) in enumerate(train_loader):
   crops of the same real frame as positives) as a **separate** term — do **not**
   pool real+synthetic into one InfoNCE (they would repel).
 
+## Stage C is wired in
+
+The sketch above is implemented (off by default, baseline training byte-identical):
+- `config.CrossDomainAlignmentConfig` — real data dirs, bank/lookup paths, weight,
+  bank momentum, match floor, temperature.
+- `pipeline.train(..., shape_alignment_config=...)` — builds the momentum bank +
+  real loader and adds the alignment term; logs `Loss/ShapeAlignment`,
+  `ShapeAlignment/ActiveFraction`, `ShapeAlignment/MeanCosine`.
+- `AtomicBatchDataset` gained `extra_label_keys` (real match keys) and optional
+  per-frame `shape_bank_global_id` emission (keyed via the Stage A lookup).
+- Entrypoint `src/poseforge/pose/contrast/scripts/run_shape_aligned_pretraining.py`.
+- Runners: `scripts_on_cluster/contrastive_shape_aligned_912_training/` (H100 + B200).
+
 ## Run order
 
 ```bash
-sbatch scripts_on_cluster/shape_cross_domain/extract_synth_descriptors.run   # Stage A
-sbatch scripts_on_cluster/shape_cross_domain/pack_real_atomic_batches.run     # Stage B
-# Stage C: wire SyntheticFeatureBank + shape_alignment_loss into contrast/pipeline.py
+sbatch scripts_on_cluster/shape_cross_domain/extract_synth_descriptors.run           # Stage A
+sbatch scripts_on_cluster/shape_cross_domain/pack_real_atomic_batches.run             # Stage B
+sbatch scripts_on_cluster/contrastive_shape_aligned_912_training/shape_aligned_912_4variants_b200.run  # Stage C
 ```
 
-> **TODO before Stage A:** set `INPUT_BASEDIR` in `extract_synth_descriptors.run`
-> to the E3 `strided_x20` atomic-batch output once it is generated.
+Offline outputs land in `/work/upramdya/stimpfli/poseforge/style_transfer/shape_cross_domain`
+(`synthetic_bank/` + `real_atomic_batches/`).
+
+> **TODO before Stage A / Stage C:** set `INPUT_BASEDIR` (Stage A) and `atomic_base`
+> (Stage C runner) to the E3 `strided_x20` atomic-batch output once it is generated.
+> They must be the same path — the Stage C `synthetic-bank-base` uses it to resolve
+> each synthetic frame's global id.

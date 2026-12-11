@@ -25,7 +25,7 @@ cd $project_root
 
 # ---- EDIT THESE ----
 INPUT_BASEDIR="/work/upramdya/stimpfli/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/strided_x20"   # TODO: confirm once E3 atomic batches are generated
-OUTPUT_DIR="/work/upramdya/stimpfli/poseforge/shape_cross_domain/synthetic_bank"
+OUTPUT_DIR="/work/upramdya/stimpfli/poseforge/style_transfer/shape_cross_domain/synthetic_bank"
 # --------------------
 
 echo "Stage A (synthetic descriptors) starting at $(date)"

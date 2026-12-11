@@ -1,4 +1,5 @@
 import io
+import json
 import torch
 import logging
 import numpy as np
@@ -21,6 +22,18 @@ from poseforge.pose.contrast.model import (
     InfoNCELoss,
     compute_alignment_metrics,
 )
+from poseforge.pose.contrast.shape_alignment import (
+    SyntheticFeatureBank,
+    shape_alignment_loss,
+)
+
+
+def _infinite_batches(dataloader: DataLoader):
+    """Yield batches forever, rebuilding the iterator each pass (unlike
+    itertools.cycle, which would cache every batch and blow up memory)."""
+    while True:
+        for batch in dataloader:
+            yield batch
 
 
 def _render_variant_similarity_heatmap(
@@ -215,12 +228,25 @@ class ContrastivePretrainingPipeline:
         optimizer_config: config.OptimizerConfig,
         artifacts_config: config.TrainingArtifactsConfig,
         seed: int = 42,
+        shape_alignment_config: config.CrossDomainAlignmentConfig | None = None,
     ) -> None:
         # Set random seed for reproducibility
         set_random_seed(seed)
 
+        # Optional cross-domain shape alignment: a momentum bank of synthetic
+        # pooled features + a real stream whose features are softly pulled toward
+        # their shape-matched synthetic features. When enabled, the synthetic
+        # train loader additionally emits a per-frame bank global id.
+        feature_bank, real_batch_iterator = None, None
+        if shape_alignment_config is not None:
+            feature_bank, real_batch_iterator = self._init_shape_alignment(
+                data_config, shape_alignment_config
+            )
+
         # Set up training and validation data
-        train_ds, train_loader = self._init_training_dataset_and_dataloader(data_config)
+        train_ds, train_loader = self._init_training_dataset_and_dataloader(
+            data_config, shape_alignment_config
+        )
         val_ds, val_loader = self._init_validation_dataset_and_dataloader(data_config)
         n_batches_per_epoch = len(train_loader)
 
@@ -254,11 +280,12 @@ class ContrastivePretrainingPipeline:
             )
             running_loss = 0.0
             running_invariance_ratio = 0.0
+            running_align = {"loss": 0.0, "active": 0.0, "cosine": 0.0, "steps": 0}
             latest_within_matrix: torch.Tensor | None = None
             latest_between_matrix: torch.Tensor | None = None
             epoch_start_time = time()
             running_start_time = time()
-            for step_idx, (atomic_batches, _) in enumerate(train_loader):
+            for step_idx, (atomic_batches, synthetic_sim_data) in enumerate(train_loader):
                 # Merge atomic batches into a single batch. The aligned
                 # random crop has already been applied per atomic batch
                 # inside the DataLoader workers (one window per frame,
@@ -270,6 +297,7 @@ class ContrastivePretrainingPipeline:
                 collapsed_batch = collapse_batch(concatenated_batch)
 
                 # Run models
+                align_metrics = None
                 with torch.amp.autocast(self.device_type, enabled=self.use_float16):
                     pred_dict = self.model(collapsed_batch)
                     h_features = pred_dict["h_features"]
@@ -278,6 +306,40 @@ class ContrastivePretrainingPipeline:
                     loss = self.loss_func(
                         z_features, n_samples=n_samples, n_variants=n_variants
                     )
+
+                    # Cross-domain shape alignment (optional): refresh the bank
+                    # with this step's synthetic features (one id per frame,
+                    # pooled across variants), then pull the real features toward
+                    # their shape-matched synthetic features.
+                    if feature_bank is not None:
+                        synthetic_global_ids = (
+                            synthetic_sim_data["shape_bank_global_id"]
+                            .reshape(-1).long().to(self.device)
+                        )
+                        pooled_per_sample = h_features_pooled.view(
+                            n_variants, n_samples, -1
+                        ).mean(dim=0)
+                        feature_bank.update(synthetic_global_ids, pooled_per_sample)
+
+                        real_atomic_batches, real_sim_data = next(real_batch_iterator)
+                        real_collapsed = collapse_batch(
+                            concat_atomic_batches(
+                                real_atomic_batches.to(self.device, non_blocking=True)
+                            )
+                        )
+                        real_pred = self.model(real_collapsed)
+                        match_indices = real_sim_data["shape_match_synthetic_index"]
+                        match_similarities = real_sim_data["shape_match_similarity"]
+                        n_matches = match_indices.shape[-1]
+                        align_loss, align_metrics = shape_alignment_loss(
+                            real_pred["h_features_pooled"],
+                            match_indices.reshape(-1, n_matches).long().to(self.device),
+                            match_similarities.reshape(-1, n_matches).to(self.device),
+                            feature_bank,
+                            shape_alignment_config,
+                        )
+                        align_metrics["loss"] = float(align_loss.detach())
+                        loss = loss + align_loss
 
                     # Check if float16 is actually being used
                     if epoch_idx == 0 and step_idx == 0:
@@ -315,6 +377,11 @@ class ContrastivePretrainingPipeline:
 
                 # Logging
                 running_loss += loss.item()
+                if align_metrics is not None:
+                    running_align["loss"] += align_metrics["loss"]
+                    running_align["active"] += align_metrics["active_fraction"]
+                    running_align["cosine"] += align_metrics["mean_cosine"]
+                    running_align["steps"] += 1
                 if step_idx % artifacts_config.logging_interval == 0 and step_idx > 0:
                     avg_loss = running_loss / artifacts_config.logging_interval
                     avg_invariance_ratio = (
@@ -334,8 +401,24 @@ class ContrastivePretrainingPipeline:
                         learning_rate=learning_rate,
                         throughput=torch.nan if step_idx == 0 else throughput,
                     )
+                    if running_align["steps"] > 0:
+                        global_step_idx = epoch_idx * n_batches_per_epoch + step_idx
+                        steps = running_align["steps"]
+                        writer.add_scalar(
+                            "Loss/ShapeAlignment", running_align["loss"] / steps,
+                            global_step_idx,
+                        )
+                        writer.add_scalar(
+                            "ShapeAlignment/ActiveFraction",
+                            running_align["active"] / steps, global_step_idx,
+                        )
+                        writer.add_scalar(
+                            "ShapeAlignment/MeanCosine",
+                            running_align["cosine"] / steps, global_step_idx,
+                        )
                     running_loss = 0.0
                     running_invariance_ratio = 0.0
+                    running_align = {"loss": 0.0, "active": 0.0, "cosine": 0.0, "steps": 0}
                     running_start_time = time()
 
                 # Run validation
@@ -393,6 +476,12 @@ class ContrastivePretrainingPipeline:
                         val_between_matrix,
                         global_step_idx,
                     )
+
+                    # Cross-domain match gallery (Images tab) so the real<->synthetic
+                    # pairs the alignment trusts can be eyeballed without leaving
+                    # TensorBoard. Best-effort: a viz failure must not stop training.
+                    if feature_bank is not None:
+                        self._log_shape_match_gallery(writer, global_step_idx)
 
                 # Save checkpoint
                 if (
@@ -576,8 +665,16 @@ class ContrastivePretrainingPipeline:
 
         return {key: tensor.to(input_device) for key, tensor in pred_dict.items()}
 
-    @staticmethod
-    def _init_training_dataset_and_dataloader(data_config: config.TrainingDataConfig):
+    def _init_training_dataset_and_dataloader(
+        self,
+        data_config: config.TrainingDataConfig,
+        shape_alignment_config: config.CrossDomainAlignmentConfig | None = None,
+    ):
+        # When aligning, the synthetic train loader also emits a per-frame bank
+        # global id (resolved via the Stage A lookup prepared in
+        # _init_shape_alignment) so the momentum bank can be keyed.
+        global_id_lookup = self._global_id_lookup if shape_alignment_config else None
+        global_id_base = self._global_id_base if shape_alignment_config else None
         return init_atomic_dataset_and_dataloader(
             data_dirs=data_config.train_data_dirs,
             atomic_batch_n_samples=data_config.atomic_batch_n_samples,
@@ -591,7 +688,92 @@ class ContrastivePretrainingPipeline:
             else None,
             crop_border_exclude=data_config.crop_border_exclude,
             crop_mode="random",
+            global_id_lookup=global_id_lookup,
+            global_id_base=global_id_base,
         )
+
+    def _init_shape_alignment(
+        self,
+        data_config: config.TrainingDataConfig,
+        align_config: config.CrossDomainAlignmentConfig,
+    ) -> tuple[SyntheticFeatureBank, "object"]:
+        """Load the synthetic bank metadata, build the momentum feature bank and
+        the (infinitely cycled) real data loader for the alignment term."""
+        bank_archive = np.load(align_config.synthetic_bank_path, allow_pickle=True)
+        bank_size = int(bank_archive["descriptors"].shape[0])
+        self._global_id_lookup = json.loads(
+            Path(align_config.synthetic_global_id_lookup_path).read_text()
+        )
+        self._global_id_base = Path(align_config.synthetic_bank_base)
+        # Kept for the TensorBoard match-gallery panel (resolves a bank global id
+        # back to its synthetic frame on disk).
+        self._match_viz = {
+            "bank_rel_paths": bank_archive["atomic_batch_rel_paths"],
+            "bank_atomic_batch_row": bank_archive["atomic_batch_row"],
+            "bank_frame_index": bank_archive["frame_index"],
+            "real_data_dirs": list(align_config.real_data_dirs),
+            "synthetic_atomic_base": align_config.synthetic_bank_base,
+        }
+
+        feature_dim = self.model.feature_extractor.output_channels
+        feature_bank = SyntheticFeatureBank(
+            n_synthetic=bank_size,
+            feature_dim=feature_dim,
+            momentum=align_config.bank_momentum,
+            device=self.device,
+        )
+
+        # Real atomic batches: single variant, carrying the top-k shape matches.
+        _, real_loader = init_atomic_dataset_and_dataloader(
+            data_dirs=align_config.real_data_dirs,
+            atomic_batch_n_samples=data_config.atomic_batch_n_samples,
+            atomic_batch_n_variants=1,
+            input_image_size=data_config.image_size,
+            batch_size=align_config.real_batch_size,
+            n_workers=data_config.n_workers,
+            n_channels=3,
+            shuffle=True,
+            crop_size=tuple(data_config.crop_size)
+            if data_config.crop_size is not None
+            else None,
+            crop_border_exclude=data_config.crop_border_exclude,
+            crop_mode="random",
+            extra_label_keys=[
+                "shape_match_synthetic_index",
+                "shape_match_similarity",
+            ],
+        )
+        logging.info(
+            "Shape alignment enabled: bank size %d (dim %d), %d real atomic batches.",
+            bank_size, feature_dim, len(real_loader.dataset),
+        )
+        return feature_bank, _infinite_batches(real_loader)
+
+    def _log_shape_match_gallery(self, writer: SummaryWriter, global_step_idx: int):
+        """Log a real<->synthetic shape-match gallery to TensorBoard (Images tab).
+
+        Best-effort: reads a few matched synthetic frames from disk and renders the
+        pairs + leg overlay; any failure is logged and swallowed so visualization
+        never interrupts training."""
+        import matplotlib.pyplot as plt
+
+        from poseforge.pose.contrast.shape_match_viz import build_shape_match_figure
+
+        try:
+            figure = build_shape_match_figure(
+                real_batches_dirs=self._match_viz["real_data_dirs"],
+                bank_rel_paths=self._match_viz["bank_rel_paths"],
+                bank_atomic_batch_row=self._match_viz["bank_atomic_batch_row"],
+                bank_frame_index=self._match_viz["bank_frame_index"],
+                synthetic_atomic_base=self._match_viz["synthetic_atomic_base"],
+                n_queries=6,
+                top_k=5,
+                seed=global_step_idx,  # vary the sampled queries across steps
+            )
+            writer.add_figure("ShapeAlignment/Matches", figure, global_step_idx)
+            plt.close(figure)
+        except Exception as viz_exception:  # noqa: BLE001 - viz must never crash training
+            logging.warning("Shape-match gallery logging failed: %s", viz_exception)
 
     @staticmethod
     def _init_validation_dataset_and_dataloader(data_config: config.TrainingDataConfig):
