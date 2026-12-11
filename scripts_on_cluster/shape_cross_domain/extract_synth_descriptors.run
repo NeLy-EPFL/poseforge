@@ -1,0 +1,36 @@
+#!/bin/bash -l
+
+# Stage A (CPU): build the synthetic shape-descriptor bank from the E3 atomic
+# batches. One descriptor per synthetic frame, from the accurate body_seg_maps.
+# Fill in INPUT_BASEDIR (the E3 strided_x20 output) and OUTPUT_DIR below.
+
+#SBATCH --job-name shape_extract_synth
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 36
+#SBATCH --mem 120GB
+#SBATCH --time 06:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/shape_cross_domain/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+project_root="/home/$USER/poseforge"
+cd $project_root
+
+# ---- EDIT THESE ----
+INPUT_BASEDIR="/work/upramdya/stimpfli/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/strided_x20"   # TODO: confirm once E3 atomic batches are generated
+OUTPUT_DIR="/work/upramdya/stimpfli/poseforge/shape_cross_domain/synthetic_bank"
+# --------------------
+
+echo "Stage A (synthetic descriptors) starting at $(date)"
+python -u scripts_on_cluster/shape_cross_domain/extract_synthetic_descriptors.py \
+    --input-basedir "$INPUT_BASEDIR" \
+    --output-dir "$OUTPUT_DIR" \
+    --n-jobs 36
+echo "Stage A ends at $(date)"

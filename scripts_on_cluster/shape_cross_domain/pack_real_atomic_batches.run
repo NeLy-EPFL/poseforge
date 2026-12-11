@@ -1,0 +1,38 @@
+#!/bin/bash -l
+
+# Stage B (CPU): match real frames (trainB) to the synthetic bank from Stage A
+# and pack them into real atomic batches (frames.mp4 + labels.h5 with the
+# accurate real mask + top-k synthetic shape matches). Run after Stage A.
+
+#SBATCH --job-name shape_pack_real
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 120GB
+#SBATCH --time 06:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/shape_cross_domain/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+project_root="/home/$USER/poseforge"
+cd $project_root
+
+dataset_root="/work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
+bank_dir="/work/upramdya/stimpfli/poseforge/shape_cross_domain/synthetic_bank"
+output_dir="/work/upramdya/stimpfli/poseforge/shape_cross_domain/real_atomic_batches"
+
+echo "Stage B (pack real) starting at $(date)"
+python -u scripts_on_cluster/shape_cross_domain/pack_real_atomic_batches.py \
+    --real-image-dir "$dataset_root/trainB" \
+    --real-mask-dir "$dataset_root/trainB_mask" \
+    --synthetic-bank-path "$bank_dir/synthetic_descriptor_bank.npz" \
+    --output-dir "$output_dir" \
+    --n-frames-per-batch 32 \
+    --match-k 10
+echo "Stage B ends at $(date)"
