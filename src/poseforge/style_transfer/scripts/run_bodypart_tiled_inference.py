@@ -217,6 +217,22 @@ def _variant_output_path(base: Path, index: int, total: int) -> Path:
     return base.with_name(f"{base.stem}_variant{index:02d}{base.suffix}")
 
 
+def _write_video_atomically(
+    output_path: Path, frames: list[np.ndarray], fps: float
+) -> None:
+    """Write to a hidden temporary file, then rename into place.
+
+    A job killed mid-write (for example by the SLURM time limit) would otherwise
+    leave a truncated video at ``output_path``, which ``skip_existing`` then treats
+    as done on resubmission. The temporary name starts with ``.incomplete_`` so the
+    extractor's ``translated_*.mp4`` glob never picks it up; the rename is atomic on
+    one filesystem.
+    """
+    temporary_path = output_path.with_name(f".incomplete_{output_path.name}")
+    write_frames_to_video(temporary_path, frames, fps=fps)
+    temporary_path.replace(output_path)
+
+
 def _load_pipelines(checkpoint_by_model: dict[str, str], device: str) -> dict:
     """Load one InferencePipeline per model key for a single variant."""
     pipelines: dict = {}
@@ -395,7 +411,7 @@ def main(config: Config) -> None:
                 thin_segment_labels,
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            write_frames_to_video(out_path, frames, fps=fps)
+            _write_video_atomically(out_path, frames, fps)
             print(f"  wrote {len(frames)} frames -> {out_path}")
             del frames
         del pipelines

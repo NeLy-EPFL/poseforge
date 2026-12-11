@@ -105,6 +105,27 @@ def extract_atomic_batches(
     n_variants = len(models)
     print(f"Using {n_variants} input variants")
 
+    # Every subsegment must hold every variant video. A partial style-transfer run
+    # (for example compose jobs killed by the SLURM time limit) otherwise surfaces
+    # only as an opaque IndexError deep inside the parallel indexing below.
+    incomplete_simulations = [
+        (path, [model for model in models if not (path / f"{model}.mp4").is_file()])
+        for path in input_simulation_paths
+    ]
+    incomplete_simulations = [
+        (path, absent) for path, absent in incomplete_simulations if absent
+    ]
+    if incomplete_simulations:
+        examples = "\n".join(
+            f"  {path}: missing {absent}" for path, absent in incomplete_simulations[:10]
+        )
+        raise FileNotFoundError(
+            f"{len(incomplete_simulations)} of {len(input_simulation_paths)} "
+            f"subsegments lack some of the {n_variants} variant videos "
+            f"(variants taken from {input_simulation_paths[0]}). First ones:\n"
+            f"{examples}\nFinish the style-transfer run before extracting."
+        )
+
     # Index all video paths
     print("Indexing all simulation data in parallel. This may take a few minutes.")
 
