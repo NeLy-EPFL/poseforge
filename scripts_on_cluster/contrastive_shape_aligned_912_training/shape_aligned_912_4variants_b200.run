@@ -36,7 +36,7 @@ echo "Training starting at $(date)"
 trial_name="$SLURM_JOB_NAME"
 
 # ---- EDIT: the E3 synthetic atomic batches (same path used as Stage A --input-basedir) ----
-atomic_base="/work/upramdya/stimpfli/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/strided_x20"   # TODO: confirm once E3 atomic batches are generated
+atomic_base="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_E3_20261130/atomic_batches_912_E3"
 # -----------------------------------------------------------------------------------------
 
 # Offline shape-matching outputs (Stage A + Stage B)

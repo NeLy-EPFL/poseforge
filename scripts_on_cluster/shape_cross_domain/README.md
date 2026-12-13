@@ -193,6 +193,6 @@ Offline outputs land in `/work/upramdya/stimpfli/poseforge/style_transfer/shape_
 (`synthetic_bank/` + `real_atomic_batches/`).
 
 > **TODO before Stage A / Stage C:** set `INPUT_BASEDIR` (Stage A) and `atomic_base`
-> (Stage C runner) to the E3 `strided_x20` atomic-batch output once it is generated.
+> (Stage C runner) to the E3 912 atomic-batch output (atomic_batches_912_E3).
 > They must be the same path — the Stage C `synthetic-bank-base` uses it to resolve
 > each synthetic frame's global id.

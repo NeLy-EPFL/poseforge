@@ -103,6 +103,21 @@ class CrossDomainAlignmentConfig(SerializableDataClass):
     # Real frames whose matches are all weak/stale contribute nothing.
     min_real_weight_sum: float = 1e-3
 
+    # --- Domain-adversarial alignment (optional, complementary to the shape
+    # pull above; see poseforge.pose.contrast.domain_adversarial). A small MLP
+    # discriminator tries to tell real vs synthetic pooled features apart, and a
+    # gradient-reversal layer trains the encoder to make the two domains'
+    # feature distributions indistinguishable. It reuses the same real forward
+    # as the shape pull, so it adds only a tiny MLP's worth of memory. ---
+    # Weight of the domain-adversarial loss. 0 disables it; set > 0 to enable.
+    adversarial_weight: float = 0.0
+    # Hidden width of the domain discriminator MLP.
+    adversarial_hidden_dim: int = 256
+    # Asymptotic gradient-reversal strength (lambda), ramped up over training.
+    adversarial_reversal_strength_max: float = 1.0
+    # Steepness of the gradient-reversal sigmoid ramp (DANN schedule).
+    adversarial_reversal_ramp_steepness: float = 10.0
+
 
 @dataclass(frozen=True)
 class OptimizerConfig(SerializableDataClass):

@@ -2,7 +2,7 @@
 
 # Stage A (CPU): build the synthetic shape-descriptor bank from the E3 atomic
 # batches. One descriptor per synthetic frame, from the accurate body_seg_maps.
-# Fill in INPUT_BASEDIR (the E3 strided_x20 output) and OUTPUT_DIR below.
+# Fill in INPUT_BASEDIR (the E3 atomic_batches_912_E3 output) and OUTPUT_DIR below.
 
 #SBATCH --job-name shape_extract_synth
 #SBATCH --nodes 1
@@ -24,7 +24,7 @@ project_root="/home/$USER/poseforge"
 cd $project_root
 
 # ---- EDIT THESE ----
-INPUT_BASEDIR="/work/upramdya/stimpfli/poseforge/style_transfer/20261130_campaign/E3_bodypart_models/strided_x20"   # TODO: confirm once E3 atomic batches are generated
+INPUT_BASEDIR="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_E3_20261130/atomic_batches_912_E3"
 OUTPUT_DIR="/work/upramdya/stimpfli/poseforge/style_transfer/shape_cross_domain/synthetic_bank"
 # --------------------
 

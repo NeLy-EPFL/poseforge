@@ -26,6 +26,11 @@ from poseforge.pose.contrast.shape_alignment import (
     SyntheticFeatureBank,
     shape_alignment_loss,
 )
+from poseforge.pose.contrast.domain_adversarial import (
+    DomainDiscriminator,
+    domain_adversarial_loss,
+    gradient_reversal_schedule,
+)
 
 
 def _infinite_batches(dataloader: DataLoader):
@@ -152,13 +157,22 @@ class ContrastivePretrainingPipeline:
         self.use_float16 = use_float16
 
     def _create_optimizer(
-        self, optimizer_config: config.OptimizerConfig
+        self,
+        optimizer_config: config.OptimizerConfig,
+        extra_module: torch.nn.Module | None = None,
     ) -> torch.optim.Optimizer:
+        param_iterables = [
+            self.model.feature_extractor.parameters(),
+            self.model.projection_head.parameters(),
+        ]
+        # The domain discriminator (when adversarial alignment is on) is trained
+        # by the same optimizer: the gradient-reversal layer flips the sign of
+        # the gradient reaching the encoder, so a single minimization step trains
+        # the discriminator normally while pushing the encoder to fool it.
+        if extra_module is not None:
+            param_iterables.append(extra_module.parameters())
         return torch.optim.Adam(
-            chain(
-                self.model.feature_extractor.parameters(),
-                self.model.projection_head.parameters(),
-            ),
+            chain(*param_iterables),
             lr=optimizer_config.adam_lr,
             weight_decay=optimizer_config.adam_weight_decay,
         )
@@ -243,12 +257,28 @@ class ContrastivePretrainingPipeline:
                 data_config, shape_alignment_config
             )
 
+        # Optional domain-adversarial alignment: a discriminator trained (via a
+        # gradient-reversal layer) to make the real and synthetic pooled-feature
+        # distributions indistinguishable. It reuses the real forward of the
+        # shape pull above, so it only runs when the real stream is enabled.
+        domain_discriminator = None
+        if (
+            shape_alignment_config is not None
+            and shape_alignment_config.adversarial_weight > 0.0
+        ):
+            domain_discriminator = DomainDiscriminator(
+                feature_dim=self.model.feature_extractor.output_channels,
+                hidden_dim=shape_alignment_config.adversarial_hidden_dim,
+            ).to(self.device)
+
         # Set up training and validation data
         train_ds, train_loader = self._init_training_dataset_and_dataloader(
             data_config, shape_alignment_config
         )
         val_ds, val_loader = self._init_validation_dataset_and_dataloader(data_config)
         n_batches_per_epoch = len(train_loader)
+        # Total optimization steps, for the gradient-reversal ramp schedule.
+        total_training_steps = max(n_epochs * n_batches_per_epoch, 1)
 
         # Set up logging dir and logger
         log_dir = Path(artifacts_config.output_basedir) / "logs"
@@ -259,8 +289,11 @@ class ContrastivePretrainingPipeline:
         checkpoint_dir = Path(artifacts_config.output_basedir) / "checkpoints"
         checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-        # Set up optimizer
-        optimizer = self._create_optimizer(optimizer_config)
+        # Set up optimizer (includes the domain discriminator when adversarial
+        # alignment is enabled).
+        optimizer = self._create_optimizer(
+            optimizer_config, extra_module=domain_discriminator
+        )
 
         # Set up mixed-precision training
         grad_scaler = torch.amp.GradScaler(self.device_type, enabled=self.use_float16)
@@ -281,6 +314,7 @@ class ContrastivePretrainingPipeline:
             running_loss = 0.0
             running_invariance_ratio = 0.0
             running_align = {"loss": 0.0, "active": 0.0, "cosine": 0.0, "steps": 0}
+            running_adv = {"loss": 0.0, "disc_accuracy": 0.0, "lambda": 0.0, "steps": 0}
             latest_within_matrix: torch.Tensor | None = None
             latest_between_matrix: torch.Tensor | None = None
             epoch_start_time = time()
@@ -298,6 +332,7 @@ class ContrastivePretrainingPipeline:
 
                 # Run models
                 align_metrics = None
+                adv_metrics = None
                 with torch.amp.autocast(self.device_type, enabled=self.use_float16):
                     pred_dict = self.model(collapsed_batch)
                     h_features = pred_dict["h_features"]
@@ -341,6 +376,29 @@ class ContrastivePretrainingPipeline:
                         align_metrics["loss"] = float(align_loss.detach())
                         loss = loss + align_loss
 
+                        # Domain-adversarial alignment (optional): push the real
+                        # and synthetic pooled-feature distributions together via
+                        # a gradient-reversed discriminator. Reuses the synthetic
+                        # and real features already computed above.
+                        if domain_discriminator is not None:
+                            global_step_idx = (
+                                epoch_idx * n_batches_per_epoch + step_idx
+                            )
+                            reversal_strength = gradient_reversal_schedule(
+                                global_step_idx / total_training_steps,
+                                shape_alignment_config.adversarial_reversal_strength_max,
+                                shape_alignment_config.adversarial_reversal_ramp_steepness,
+                            )
+                            adv_loss, adv_metrics = domain_adversarial_loss(
+                                h_features_pooled,
+                                real_pred["h_features_pooled"],
+                                domain_discriminator,
+                                reversal_strength,
+                                shape_alignment_config.adversarial_weight,
+                            )
+                            adv_metrics["lambda"] = reversal_strength
+                            loss = loss + adv_loss
+
                     # Check if float16 is actually being used
                     if epoch_idx == 0 and step_idx == 0:
                         self._check_amp_status_for_model_params(
@@ -382,6 +440,11 @@ class ContrastivePretrainingPipeline:
                     running_align["active"] += align_metrics["active_fraction"]
                     running_align["cosine"] += align_metrics["mean_cosine"]
                     running_align["steps"] += 1
+                if adv_metrics is not None:
+                    running_adv["loss"] += adv_metrics["loss"]
+                    running_adv["disc_accuracy"] += adv_metrics["disc_accuracy"]
+                    running_adv["lambda"] += adv_metrics["lambda"]
+                    running_adv["steps"] += 1
                 if step_idx % artifacts_config.logging_interval == 0 and step_idx > 0:
                     avg_loss = running_loss / artifacts_config.logging_interval
                     avg_invariance_ratio = (
@@ -416,9 +479,27 @@ class ContrastivePretrainingPipeline:
                             "ShapeAlignment/MeanCosine",
                             running_align["cosine"] / steps, global_step_idx,
                         )
+                    if running_adv["steps"] > 0:
+                        global_step_idx = epoch_idx * n_batches_per_epoch + step_idx
+                        adv_steps = running_adv["steps"]
+                        writer.add_scalar(
+                            "Loss/Adversarial", running_adv["loss"] / adv_steps,
+                            global_step_idx,
+                        )
+                        writer.add_scalar(
+                            "Adversarial/DiscriminatorAccuracy",
+                            running_adv["disc_accuracy"] / adv_steps, global_step_idx,
+                        )
+                        writer.add_scalar(
+                            "Adversarial/ReversalStrength",
+                            running_adv["lambda"] / adv_steps, global_step_idx,
+                        )
                     running_loss = 0.0
                     running_invariance_ratio = 0.0
                     running_align = {"loss": 0.0, "active": 0.0, "cosine": 0.0, "steps": 0}
+                    running_adv = {
+                        "loss": 0.0, "disc_accuracy": 0.0, "lambda": 0.0, "steps": 0
+                    }
                     running_start_time = time()
 
                 # Run validation

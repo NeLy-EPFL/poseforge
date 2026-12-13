@@ -1,6 +1,6 @@
 """Stage A (CPU cluster): build the synthetic shape-descriptor bank.
 
-Walks the synthetic atomic batches (the E3 ``strided_x20`` output, or any dir of
+Walks the synthetic atomic batches (the E3 ``atomic_batches_912_E3`` output, or any dir of
 ``atomicbatch*_labels.h5``), reads the ACCURATE integer segmentation
 ``body_seg_maps`` from each h5, and computes one body-removed leg descriptor per
 frame. Writes a single descriptor bank plus an index that records, for every
