@@ -159,6 +159,12 @@ class Pose2p5DPipeline:
 
         # Training loop
         self.model.train()
+        # Number of consecutive batches that had no in-frame x-y keypoints. A
+        # few scattered empty batches (e.g. a clip where the fly's legs leave
+        # the crop) are tolerated and only logged; a long run of them means the
+        # whole dataset is off-frame (a crop / input_image_size / data bug) and
+        # training is aborted rather than silently wasting an epoch on it.
+        consecutive_empty_batches = 0
         for epoch_idx in range(n_epochs):
             # Unfreeze encoder when warm-up period is over
             if epoch_idx == freeze_encoder_n_epochs and freeze_encoder_n_epochs > 0:
@@ -228,6 +234,10 @@ class Pose2p5DPipeline:
                         depth_labels=depth_labels,
                         bin_values=self.model.depth_bin_centers,  # buffered upon init
                     )
+                    # Per-batch diagnostic counts: pull them out so loss_dict
+                    # below holds only the actual (tensor) loss terms.
+                    n_valid_xy_keypoints = loss_dict.pop("n_valid_xy_keypoints")
+                    n_valid_depth_keypoints = loss_dict.pop("n_valid_depth_keypoints")
 
                     # Check if float16 is used
                     if epoch_idx == 0 and step_idx == 0:
@@ -243,9 +253,46 @@ class Pose2p5DPipeline:
 
                 # Backpropagate and optimize
                 optimizer.zero_grad(set_to_none=True)  # set_to_none saves memory
-                grad_scaler.scale(loss_dict["total_loss"]).backward()
-                grad_scaler.step(optimizer)
-                grad_scaler.update()
+
+                # A batch with no in-frame x-y keypoints carries no localization
+                # signal; if its depth labels are all OOB too it carries no
+                # signal at all (total_loss is an exact zero that would only
+                # move the weights via stale momentum / weight decay). Never
+                # correct this silently: log it, count it, and abort if it
+                # persists for a whole epoch (a systematic data/config error).
+                batch_has_no_xy_signal = n_valid_xy_keypoints == 0
+                batch_has_no_signal = (
+                    n_valid_xy_keypoints == 0 and n_valid_depth_keypoints == 0
+                )
+                if batch_has_no_xy_signal:
+                    consecutive_empty_batches += 1
+                    logging.info(
+                        f"Epoch {epoch_idx} step {step_idx}: no in-frame x-y "
+                        f"keypoints in this batch "
+                        f"(n_valid_depth_keypoints={n_valid_depth_keypoints}). "
+                        + (
+                            "No gradient at all; skipping the optimizer step. "
+                            if batch_has_no_signal
+                            else ""
+                        )
+                        + f"Consecutive empty batches: {consecutive_empty_batches}."
+                    )
+                    if consecutive_empty_batches >= n_batches_per_epoch:
+                        raise RuntimeError(
+                            f"{consecutive_empty_batches} consecutive batches "
+                            f"(>= one full epoch of {n_batches_per_epoch}) had no "
+                            f"in-frame keypoints. Aborting: this points to a "
+                            f"crop / input_image_size / data problem, not a few "
+                            f"off-frame clips. Masking cannot learn from empty "
+                            f"batches."
+                        )
+                else:
+                    consecutive_empty_batches = 0
+
+                if not batch_has_no_signal:
+                    grad_scaler.scale(loss_dict["total_loss"]).backward()
+                    grad_scaler.step(optimizer)
+                    grad_scaler.update()
 
                 # Logging
                 for key, loss in loss_dict.items():
@@ -400,7 +447,11 @@ class Pose2p5DPipeline:
                         depth_labels=depth_labels_adjusted,
                         bin_values=self.model.depth_bin_centers,  # buffered upon init
                     )
-                
+                    # Drop the per-batch diagnostic counts so the accumulation
+                    # below averages only the actual loss terms.
+                    loss_dict.pop("n_valid_xy_keypoints", None)
+                    loss_dict.pop("n_valid_depth_keypoints", None)
+
                 # Capture first batch for visualization (up to 3 samples)
                 if step_idx == 0:
                     n_samples = min(3, frames_collapsed.shape[0])

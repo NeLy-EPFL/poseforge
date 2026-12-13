@@ -155,10 +155,15 @@ class LossConfig(SerializableDataClass):
     depth_ce_loss_weight: float = 1.0
     # Weight for depth L1 loss term
     depth_l1_loss_weight: float = 0.25
-    # How to handle out-of-bounds (OOB) depth labels (i.e. depth values outside
-    # [depth_min, depth_max]): "clamp" (clamp to valid range), "drop" (ignore OOB
-    # labels) or "ignore"
-    oob_treatment: str = "drop"
+    # How to handle out-of-bounds (OOB) labels (x-y outside the heatmap, or depth
+    # outside [depth_min, depth_max]): "clamp" (clamp to valid range), "drop"
+    # (drop every sample that has any OOB keypoint), "mask" (keep every sample but
+    # exclude only the individual OOB keypoints from the loss) or "ignore".
+    # "mask" is the default: a partially-OOB frame (e.g. a hind-leg claw tip off
+    # the bottom edge) still trains its ~30 in-frame keypoints instead of being
+    # thrown away, and a fully-OOB batch can no longer produce a zero loss without
+    # a grad_fn (the crash "drop" hits on such a batch).
+    oob_treatment: str = "mask"
 
 
 @dataclass(frozen=True)

@@ -874,9 +874,16 @@ class Pose2p5DLoss(nn.Module):
             depth_ce_loss_weight (float): Weight for cross-entropy term in
                 depth loss.
             depth_l1_loss_weight (float): Weight for L1 term in depth loss.
-            oob_treatment (str): What to do with out-of-bounds depth
+            oob_treatment (str): What to do with out-of-bounds (OOB)
                 labels. Options: "clamp" (clamp to valid range), "drop"
-                (ignore OOB labels) or "ignore".
+                (drop every sample that has any OOB keypoint), "mask"
+                (keep every sample but exclude only the individual OOB
+                keypoints from the loss) or "ignore". "mask" is the
+                recommended setting: it keeps the in-frame keypoints of a
+                partially-OOB frame instead of throwing the whole frame
+                away, and it can never produce a fully-empty batch (so it
+                also removes the zero-loss crash that "drop" hits when an
+                entire batch is OOB).
         """
         super().__init__()
         self.heatmap_loss_func = heatmap_loss_func.lower()
@@ -898,10 +905,10 @@ class Pose2p5DLoss(nn.Module):
             raise ValueError(
                 f'Invalid heatmap_loss: {heatmap_loss_func}. Must be "mse" or "kl".'
             )
-        if oob_treatment not in ["clamp", "drop", "ignore"]:
+        if self.oob_treatment not in ["clamp", "drop", "mask", "ignore"]:
             raise ValueError(
-                f"Invalid depth_oob_treatment: {oob_treatment}. "
-                'Must be "clamp", "drop" or "ignore".'
+                f"Invalid oob_treatment: {oob_treatment}. "
+                'Must be "clamp", "drop", "mask" or "ignore".'
             )
 
     @classmethod
@@ -1007,8 +1014,38 @@ class Pose2p5DLoss(nn.Module):
         return heatmaps
 
     @staticmethod
+    def _masked_mean_over_keypoints(
+        per_keypoint_loss: torch.Tensor, valid_mask: torch.Tensor | None
+    ) -> torch.Tensor:
+        """Average a per-keypoint loss over the batch and keypoints.
+
+        Args:
+            per_keypoint_loss (torch.Tensor): Loss for each keypoint of each
+                sample, shape (batch_size, n_keypoints).
+            valid_mask (torch.Tensor | None): If given, a (batch_size,
+                n_keypoints) mask whose non-zero entries mark the keypoints
+                to keep; out-of-bounds keypoints are excluded from the mean.
+                If None, a plain mean over all keypoints is returned
+                (identical to the previous, non-masked behaviour).
+
+        Returns:
+            torch.Tensor: Scalar loss. The result keeps a gradient path even
+            when no keypoint is valid (the masked loss is then exactly zero
+            with a zero gradient), so a fully out-of-bounds batch never
+            produces a loss without a grad_fn.
+        """
+        if valid_mask is None:
+            return per_keypoint_loss.mean()
+        valid_mask = valid_mask.to(per_keypoint_loss.dtype)
+        denominator = valid_mask.sum().clamp_min(1.0)
+        return (per_keypoint_loss * valid_mask).sum() / denominator
+
+    @staticmethod
     def _compute_xy_heatmap_loss(
-        loss_function: str, heatmaps: torch.Tensor, heatmap_labels: torch.Tensor
+        loss_function: str,
+        heatmaps: torch.Tensor,
+        heatmap_labels: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Loss on the X-Y coordinates prediction: compute the loss between
         predicted heatmaps and ground truth heatmaps.
@@ -1020,13 +1057,21 @@ class Pose2p5DLoss(nn.Module):
                 (batch_size, n_keypoints, n_rows_out, n_cols_out).
             heatmap_labels (torch.Tensor): Ground truth heatmaps of shape
                 (batch_size, n_keypoints, n_rows_out, n_cols_out).
+            valid_mask (torch.Tensor | None): Optional (batch_size,
+                n_keypoints) mask of keypoints whose x-y label is in-bounds.
+                When given, out-of-bounds keypoints are excluded from the
+                mean. When None, every keypoint contributes (unchanged
+                behaviour).
 
         Returns:
             torch.Tensor: Computed loss (scalar).
         """
         batch_size, n_keypoints, n_rows_out, n_cols_out = heatmaps.shape
         if loss_function == "mse":
-            return F.mse_loss(heatmaps, heatmap_labels)
+            per_keypoint_loss = ((heatmaps - heatmap_labels) ** 2).mean(dim=(2, 3))
+            return Pose2p5DLoss._masked_mean_over_keypoints(
+                per_keypoint_loss, valid_mask
+            )
         elif loss_function == "kl":
             # KL(target || pred); compute log-softmax over pixels
             logp = F.log_softmax(
@@ -1035,7 +1080,7 @@ class Pose2p5DLoss(nn.Module):
             kl = (
                 heatmap_labels * (torch.log(heatmap_labels.clamp_min(1e-6)) - logp)
             ).sum(dim=(2, 3))
-            return kl.mean()
+            return Pose2p5DLoss._masked_mean_over_keypoints(kl, valid_mask)
         else:
             raise ValueError(f"Invalid loss_function: {loss_function}.")
 
@@ -1045,6 +1090,7 @@ class Pose2p5DLoss(nn.Module):
         z_labels: torch.Tensor,
         bin_values: torch.Tensor,
         sigma_bins: float = 0.1,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute the cross-entropy loss on the depth prediction (depth
         is treated as a classification problem over discrete bins). We use
@@ -1061,6 +1107,11 @@ class Pose2p5DLoss(nn.Module):
                 discrete bin. Shape: (depth_n_bins,).
             sigma_bins (float): Standard deviation of Gaussian used to
                 soften the one-hot labels (in number of bins).
+            valid_mask (torch.Tensor | None): Optional (batch_size,
+                n_keypoints) mask of keypoints whose depth label is
+                in-bounds. When given, out-of-bounds keypoints are excluded
+                from the mean. When None, every keypoint contributes
+                (unchanged behaviour).
 
         Returns:
             torch.Tensor: Computed cross-entropy loss (scalar).
@@ -1081,11 +1132,14 @@ class Pose2p5DLoss(nn.Module):
         # H(label, pred) = \sum_i label_i * log(pred_i)
         logp_pred = F.log_softmax(depth_logits, dim=-1)
         ce = -(soft_labels * logp_pred).sum(dim=-1)  # (batch_size, n_keypoints)
-        return ce.mean()
+        return Pose2p5DLoss._masked_mean_over_keypoints(ce, valid_mask)
 
     @staticmethod
     def _compute_depth_l1_loss(
-        depth_logits: torch.Tensor, z_labels: torch.Tensor, bin_values: torch.Tensor
+        depth_logits: torch.Tensor,
+        z_labels: torch.Tensor,
+        bin_values: torch.Tensor,
+        valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Compute the L1 loss on the depth prediction (regression on
         expected depth computed based on logits).
@@ -1097,6 +1151,11 @@ class Pose2p5DLoss(nn.Module):
                 (batch_size, n_keypoints).
             bin_values (torch.Tensor): Center values (i.e. depths) of each
                 discrete bin. Shape: (depth_n_bins,).
+            valid_mask (torch.Tensor | None): Optional (batch_size,
+                n_keypoints) mask of keypoints whose depth label is
+                in-bounds. When given, out-of-bounds keypoints are excluded
+                from the mean. When None, every keypoint contributes
+                (unchanged behaviour).
 
         Returns:
             torch.Tensor: Computed L1 loss (scalar).
@@ -1105,8 +1164,8 @@ class Pose2p5DLoss(nn.Module):
         bin_probs = F.softmax(depth_logits, dim=-1)
         # Compute expected depth, shape is now (batch_size, n_keypoints)
         depth_expected = (bin_probs * bin_values.view(1, 1, -1)).sum(dim=-1)
-        l1_loss = F.l1_loss(depth_expected, z_labels, reduction="mean")
-        return l1_loss
+        per_keypoint_l1 = (depth_expected - z_labels).abs()  # (batch, n_keypoints)
+        return Pose2p5DLoss._masked_mean_over_keypoints(per_keypoint_l1, valid_mask)
 
     def _get_oob_masks(
         self,
@@ -1132,6 +1191,44 @@ class Pose2p5DLoss(nn.Module):
         combined_oob = xy_oob | depth_oob
         return xy_oob, depth_oob, combined_oob  # all (batch_size,)
 
+    @staticmethod
+    def _get_per_keypoint_valid_masks(
+        xy_labels_in_output_dim: torch.Tensor,
+        depth_labels: torch.Tensor,
+        heatmap_size: tuple[int, int],
+        bin_values: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-keypoint (not per-sample) in-bounds masks, for oob_treatment
+        'mask'. Unlike `_get_oob_masks`, the keypoint axis is NOT reduced, so
+        a single out-of-bounds keypoint only removes itself from the loss and
+        the rest of the frame is still trained.
+
+        Args:
+            xy_labels_in_output_dim (torch.Tensor): x-y labels in heatmap
+                coordinates, shape (batch_size, n_keypoints, 2).
+            depth_labels (torch.Tensor): Depth labels, shape (batch_size,
+                n_keypoints).
+            heatmap_size (tuple[int, int]): Heatmap size as (n_rows, n_cols).
+            bin_values (torch.Tensor): Depth bin centers, shape
+                (depth_n_bins,).
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: (xy_valid, depth_valid), each a
+            boolean (batch_size, n_keypoints) tensor that is True where the
+            keypoint's x-y (respectively depth) label is in-bounds. The two
+            masks are independent so a keypoint whose x-y is off-frame can
+            still train the depth head, and vice versa.
+        """
+        n_rows, n_cols = heatmap_size
+        xy_oob = (
+            (xy_labels_in_output_dim[..., 0] < 0)
+            | (xy_labels_in_output_dim[..., 0] >= n_cols)
+            | (xy_labels_in_output_dim[..., 1] < 0)
+            | (xy_labels_in_output_dim[..., 1] >= n_rows)
+        )  # (batch_size, n_keypoints)
+        depth_oob = (depth_labels < bin_values[0]) | (depth_labels > bin_values[-1])
+        return ~xy_oob, ~depth_oob
+
     def _treat_oob(
         self,
         xy_labels_in_output_dim: torch.Tensor,
@@ -1140,7 +1237,11 @@ class Pose2p5DLoss(nn.Module):
         depth_logits: torch.Tensor,
         heatmap_size: tuple[int, int],
         bin_values: torch.Tensor,
-    ) -> dict[str, torch.Tensor] | None:
+    ) -> dict[str, torch.Tensor | None] | None:
+        device = xy_labels_in_output_dim.device
+        xy_valid_mask: torch.Tensor | None = None
+        depth_valid_mask: torch.Tensor | None = None
+
         xy_oob, depth_oob, combined_oob = self._get_oob_masks(
             xy_labels_in_output_dim, depth_labels, heatmap_size, bin_values
         )
@@ -1154,8 +1255,6 @@ class Pose2p5DLoss(nn.Module):
                 f"out of {xy_labels_in_output_dim.shape[0]} in the current batch. "
                 f"Using oob_treatment='{self.oob_treatment}'."
             )
-
-            device = xy_labels_in_output_dim.device
 
             if self.oob_treatment == "clamp":
                 n_rows, n_cols = heatmap_size
@@ -1182,17 +1281,44 @@ class Pose2p5DLoss(nn.Module):
                     xy_heatmaps = xy_heatmaps[keep_mask, :, :, :]
                     depth_logits = depth_logits[keep_mask, :, :]
 
+            elif self.oob_treatment == "mask":
+                # Per-keypoint handling is done below so the masks exist even
+                # for the (rare) call where this branch is not entered.
+                pass
+
             elif self.oob_treatment == "ignore":
                 pass  # do nothing
 
             else:
                 raise ValueError(f"Invalid oob_treatment: {self.oob_treatment}.")
 
+        if self.oob_treatment == "mask":
+            # Keep every sample; exclude only the individual out-of-bounds
+            # keypoints from the loss via per-keypoint masks (computed on the
+            # ORIGINAL labels, before the clamp below).
+            xy_valid_mask, depth_valid_mask = self._get_per_keypoint_valid_masks(
+                xy_labels_in_output_dim, depth_labels, heatmap_size, bin_values
+            )
+            # Clamp the (masked-out) OOB labels into range so the Gaussian
+            # heatmap targets and depth soft-labels stay numerically defined;
+            # these keypoints contribute zero to the loss regardless.
+            n_rows, n_cols = heatmap_size
+            min_xy = torch.tensor([0, 0], device=device)
+            max_xy = torch.tensor([n_cols - 1, n_rows - 1], device=device)
+            xy_labels_in_output_dim = torch.clamp(
+                xy_labels_in_output_dim, min=min_xy, max=max_xy
+            )
+            depth_labels = torch.clamp(
+                depth_labels, min=bin_values[0], max=bin_values[-1]
+            )
+
         return {
             "xy_labels_in_output_dim": xy_labels_in_output_dim,
             "depth_labels": depth_labels,
             "xy_heatmaps": xy_heatmaps,
             "depth_logits": depth_logits,
+            "xy_valid_mask": xy_valid_mask,
+            "depth_valid_mask": depth_valid_mask,
         }
 
     def forward(
@@ -1201,7 +1327,7 @@ class Pose2p5DLoss(nn.Module):
         xy_labels: torch.Tensor,
         depth_labels: torch.Tensor,
         bin_values: torch.Tensor,
-    ) -> dict[str, torch.Tensor]:
+    ) -> dict[str, torch.Tensor | int]:
         """
         Args:
             pred_dict (dict[str, torch.Tensor]): Output of
@@ -1222,6 +1348,9 @@ class Pose2p5DLoss(nn.Module):
                     prediction (scalar).
                 "depth_l1_loss": (torch.Tensor) L1 loss on depth prediction
                     (scalar).
+                "n_valid_xy_keypoints": (int) Number of in-bounds keypoints
+                    (summed over the batch) that contributed to the x-y loss.
+                "n_valid_depth_keypoints": (int) Same, for the depth losses.
         """
         xy_heatmaps = pred_dict["xy_heatmaps"]
         depth_logits = pred_dict["depth_logits"]
@@ -1251,11 +1380,17 @@ class Pose2p5DLoss(nn.Module):
                 "xy_heatmap_loss": torch.tensor(0.0, device=device),
                 "depth_ce_loss": torch.tensor(0.0, device=device),
                 "depth_l1_loss": torch.tensor(0.0, device=device),
+                "n_valid_xy_keypoints": 0,
+                "n_valid_depth_keypoints": 0,
             }
         xy_labels_in_output_dim = oob_treated_data["xy_labels_in_output_dim"]
         depth_labels = oob_treated_data["depth_labels"]
         xy_heatmaps = oob_treated_data["xy_heatmaps"]
         depth_logits = oob_treated_data["depth_logits"]
+        # Per-keypoint masks (only populated for oob_treatment="mask"; None
+        # otherwise, in which case every keypoint contributes to the loss).
+        xy_valid_mask = oob_treated_data["xy_valid_mask"]
+        depth_valid_mask = oob_treated_data["depth_valid_mask"]
 
         # Expand xy labels to heatmap labels
         heatmap_labels = self._expand_xy_labels_to_gaussian_heatmaps(
@@ -1266,7 +1401,10 @@ class Pose2p5DLoss(nn.Module):
 
         # Compute x-y prediction loss on heatmaps
         xy_heatmap_loss = self._compute_xy_heatmap_loss(
-            self.heatmap_loss_func, xy_heatmaps, heatmap_labels
+            self.heatmap_loss_func,
+            xy_heatmaps,
+            heatmap_labels,
+            valid_mask=xy_valid_mask,
         )
 
         # Compute depth losses
@@ -1275,9 +1413,10 @@ class Pose2p5DLoss(nn.Module):
             depth_labels,
             bin_values,
             self.depth_sigma_bins,
+            valid_mask=depth_valid_mask,
         )
         depth_l1_loss = self._compute_depth_l1_loss(
-            depth_logits, depth_labels, bin_values
+            depth_logits, depth_labels, bin_values, valid_mask=depth_valid_mask
         )
 
         # Compute final loss
@@ -1286,9 +1425,26 @@ class Pose2p5DLoss(nn.Module):
             + self.depth_ce_loss_weight * depth_ce_loss
             + self.depth_l1_loss_weight * depth_l1_loss
         )
+
+        # Report how many keypoints actually contributed to each loss term. For
+        # "mask" this is the count of in-bounds keypoints (summed over the whole
+        # batch); otherwise every retained keypoint counts. The training loop
+        # uses this to detect a batch with no in-frame x-y labels and act on it,
+        # rather than silently optimizing a near-zero loss.
+        if xy_valid_mask is not None:
+            n_valid_xy_keypoints = int(xy_valid_mask.sum().item())
+        else:
+            n_valid_xy_keypoints = int(xy_heatmaps.shape[0] * xy_heatmaps.shape[1])
+        if depth_valid_mask is not None:
+            n_valid_depth_keypoints = int(depth_valid_mask.sum().item())
+        else:
+            n_valid_depth_keypoints = int(depth_logits.shape[0] * depth_logits.shape[1])
+
         return {
             "total_loss": total_loss,
             "xy_heatmap_loss": xy_heatmap_loss,
             "depth_ce_loss": depth_ce_loss,
             "depth_l1_loss": depth_l1_loss,
+            "n_valid_xy_keypoints": n_valid_xy_keypoints,
+            "n_valid_depth_keypoints": n_valid_depth_keypoints,
         }
