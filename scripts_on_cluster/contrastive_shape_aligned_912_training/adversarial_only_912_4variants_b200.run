@@ -1,0 +1,118 @@
+#!/bin/bash -l
+
+# Contrastive pretraining (full 912 frames, top-4 variants) with ONLY the
+# domain-adversarial cross-domain alignment term -- the shape-match pull is
+# switched off (--shape-alignment-config.weight 0.0).
+#
+# A gradient-reversed discriminator makes the real and synthetic pooled-feature
+# DISTRIBUTIONS indistinguishable (marginal, distribution-level alignment). This
+# is the adversarial-only sibling of shape_adversarial_912_4variants_b200.run
+# (which runs BOTH the shape pull and the adversarial term), so the two
+# experiment lines can be compared to isolate what the adversarial term alone
+# buys. InfoNCE stays the dominant objective; the adversarial weight is small.
+#
+# NOTE: the shape-alignment config is still provided in full. The momentum
+# feature bank and the extra real forward pass it sets up are exactly what the
+# adversarial discriminator consumes; only the shape-pull WEIGHT is zeroed, so
+# the shape-match loss contributes nothing while the real/synthetic features it
+# produces still feed the discriminator.
+#
+# This is a long run (30 epochs). Checkpoints and validation are logged every
+# 100 STEPS (the request said "every 100 epochs", but the intervals in this
+# pipeline are counted in optimizer steps, and 100 epochs would never fire
+# inside a 30-epoch run). Adjust checkpoint-interval / validation-interval below
+# if a different cadence is wanted.
+#
+# Prerequisites (run first): Stage A + Stage B in
+# scripts_on_cluster/shape_cross_domain, producing the synthetic bank and the
+# real atomic batches under $shape_dir below.
+
+#SBATCH --job-name adversarial_only_912_4var_b200
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 200GB
+#SBATCH --time 48:00:00
+#SBATCH --partition=b200
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/contrastive_shape_aligned_912_training/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+# ffmpeg pipe fds accumulate across persistent workers; raise the limits.
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+# Let the allocator reuse fragmented reserved blocks: this run sits close to the
+# GPU memory ceiling (synthetic forward + real forward), so reclaiming the
+# reserved-but-unallocated headroom buys the margin the adversarial term needs.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+cd $HOME/poseforge
+echo "Training starting at $(date)"
+
+trial_name="$SLURM_JOB_NAME"
+
+# ---- EDIT: the E3 synthetic atomic batches (same path used as Stage A --input-basedir) ----
+atomic_base="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_E3_20261130/atomic_batches_912_E3"
+# -----------------------------------------------------------------------------------------
+
+# Offline shape-matching outputs (Stage A + Stage B)
+shape_dir="/work/upramdya/stimpfli/poseforge/style_transfer/shape_cross_domain"
+# Distinct experiment line (adversarial-only) so logs and checkpoints never mix
+# with the shape-only or shape+adversarial runs.
+out_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_adversarial_only_20261214/$trial_name"
+
+# Hold out one trial for validation; train on all the others (synthetic stream).
+val_trial="BO_Gal4_fly1_trial002"
+train_dirs=()
+for d in "$atomic_base"/*/; do
+    d="${d%/}"
+    if [ "$(basename "$d")" != "$val_trial" ]; then
+        train_dirs+=("$d")
+    fi
+done
+echo "Train trials: ${#train_dirs[@]}; val trial: $val_trial"
+
+python -u src/poseforge/pose/contrast/scripts/run_shape_aligned_pretraining.py \
+    --n-epochs 30 \
+    --seed 42 \
+    --model-architecture-config.projection-head-hidden-dim 512 \
+    --model-architecture-config.projection-head-output-dim 256 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --loss-config.info-nce-temperature 0.1 \
+    --training-data-config.train-data-dirs "${train_dirs[@]}" \
+    --training-data-config.val-data-dirs "$atomic_base/$val_trial" \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 4 \
+    --training-data-config.train-batch-size 192 \
+    --training-data-config.val-batch-size 192 \
+    --training-data-config.image-size 912 912 \
+    --training-data-config.n-workers 4 \
+    --optimizer-config.adam-lr 3e-5 \
+    --optimizer-config.adam-weight-decay 1e-4 \
+    --shape-alignment-config.real-data-dirs "$shape_dir/real_atomic_batches" \
+    --shape-alignment-config.synthetic-bank-path "$shape_dir/synthetic_bank/synthetic_descriptor_bank.npz" \
+    --shape-alignment-config.synthetic-global-id-lookup-path "$shape_dir/synthetic_bank/synthetic_global_id_lookup.json" \
+    --shape-alignment-config.synthetic-bank-base "$atomic_base" \
+    --shape-alignment-config.real-batch-size 64 \
+    --shape-alignment-config.weight 0.0 \
+    --shape-alignment-config.bank-momentum 0.9 \
+    --shape-alignment-config.min-match-similarity 0.25 \
+    --shape-alignment-config.similarity-temperature 0.1 \
+    --shape-alignment-config.adversarial-weight 0.1 \
+    --shape-alignment-config.adversarial-hidden-dim 256 \
+    --shape-alignment-config.adversarial-reversal-strength-max 1.0 \
+    --shape-alignment-config.adversarial-reversal-ramp-steepness 10.0 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 100 \
+    --training-artifacts-config.validation-interval 100 \
+    --training-artifacts-config.n-batches-per-validation 100
+
+echo "Training ends at $(date)"
