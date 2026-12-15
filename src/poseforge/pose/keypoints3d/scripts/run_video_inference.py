@@ -256,7 +256,7 @@ def run_video_inference(
             break
 
         orig_frames_buffer.append(frame)
-        resized = cv2.resize(frame, (target_w, target_h))
+        resized = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_AREA)
         frames_buffer.append(resized)
 
         if len(frames_buffer) >= batch_size:

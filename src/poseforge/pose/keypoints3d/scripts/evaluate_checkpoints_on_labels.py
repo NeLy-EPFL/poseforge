@@ -265,7 +265,7 @@ def predict_full_keypoints(
         chunk = frames_rgb[start : start + batch_size]
         original_sizes = [(frame.shape[1], frame.shape[0]) for frame in chunk]  # (w, h)
         batch = np.stack(
-            [cv2.resize(frame, (target_width, target_height)) for frame in chunk],
+            [cv2.resize(frame, (target_width, target_height), interpolation=cv2.INTER_AREA) for frame in chunk],
             axis=0,
         )
         batch_float = batch.astype(np.float32).transpose(0, 3, 1, 2) / 255.0

@@ -156,7 +156,7 @@ def _infer_full_res(
     for start in range(0, len(frames_rgb), batch_size):
         chunk = frames_rgb[start : start + batch_size]
         batch = np.stack(
-            [cv2.resize(f, (target_w, target_h)) for f in chunk], axis=0
+            [cv2.resize(f, (target_w, target_h), interpolation=cv2.INTER_AREA) for f in chunk], axis=0
         )  # (N, H, W, 3) RGB
         batch_float = batch.astype(np.float32).transpose(0, 3, 1, 2) / 255.0
         tensor = torch.from_numpy(batch_float)

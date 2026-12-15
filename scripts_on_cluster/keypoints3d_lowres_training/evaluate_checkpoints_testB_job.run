@@ -1,0 +1,77 @@
+#!/bin/bash -l
+
+#SBATCH --job-name keypoints3d_lowres256_eval_testB
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 8
+#SBATCH --mem 45GB
+#SBATCH --time 02:00:00
+#SBATCH --partition=l40s
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_lowres_training/output_%x.log
+
+# ============================================================================
+# Step 4 of the low-resolution keypoints3d campaign: pick the best 256
+# checkpoint on the hand-labelled real Spotlight frames (testB split).
+#
+# Scores every checkpoint of the 256 run (job.run) and, as a reference, every
+# checkpoint of the 912 baseline it was copied from, in one ranking. The
+# evaluation script reads each run's input_image_size from its saved config,
+# shrinks the real frames to it with area interpolation (as the 256 training
+# frames were made), and scales the predictions back to full resolution, so
+# 256 and 912 errors are in the same full-resolution pixels.
+#
+# Uses the same label bundle as keypoints3d_training/evaluate_checkpoints_testB_job.run
+# but writes to its own results folder so the earlier results are kept.
+#
+# Then look at results_lowres256/comparison.csv (ranking),
+# per_keypoint_median_error.csv, and the worst-frames montages; with ~10
+# labelled frames, treat the top group as a tie and break it on the montages.
+# ============================================================================
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+cd $HOME/poseforge
+
+keypoints3d_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d"
+
+# ---- Target-domain label bundle (same as the 912 evaluation) ----
+labels_dir="${keypoints3d_dir}/testB_eval"
+labels_npz="${labels_dir}/testB_keypoint_labels.npz"
+image_dir="${labels_dir}"
+out_dir="${labels_dir}/results_lowres256"
+
+# ---- Checkpoints to score ----
+lowres_checkpoints_glob="${keypoints3d_dir}/output_20261214_lowres256/checkpoints/*.model.pth"
+# 912 baseline for comparison; set to "" to score only the 256 run.
+fullres_reference_checkpoints_glob="${keypoints3d_dir}/output_20261125_b200_tiled/checkpoints/*.model.pth"
+
+eval_cli_path="src/poseforge/pose/keypoints3d/scripts/evaluate_checkpoints_on_labels.py"
+
+echo "Evaluation starting at $(date)"
+echo "Low-resolution checkpoints: $(ls -1 ${lowres_checkpoints_glob} 2>/dev/null | wc -l)"
+checkpoint_globs=("$lowres_checkpoints_glob")
+if [ -n "$fullres_reference_checkpoints_glob" ]; then
+    echo "912 reference checkpoints: $(ls -1 ${fullres_reference_checkpoints_glob} 2>/dev/null | wc -l)"
+    checkpoint_globs+=("$fullres_reference_checkpoints_glob")
+fi
+
+# Globs are passed QUOTED so the Python script expands them itself.
+python -u "$eval_cli_path" \
+    --labels "$labels_npz" \
+    --image-dir "$image_dir" \
+    --output-dir "$out_dir" \
+    --device cuda \
+    --batch-size 16 \
+    --pck-thresholds 10 20 40 \
+    --rank-by median_error_px \
+    --montage-top-k 5 \
+    --montage-worst-frames 9 \
+    "${checkpoint_globs[@]}"
+
+echo "Evaluation ends at $(date)"
+echo "Results in: ${out_dir}"
