@@ -120,16 +120,32 @@ class Pose2p5DPipeline:
         # Set up optimizer
         optimizer = self._create_optimizer(optimizer_config)
 
-        # Encoder freezing: set encoder LR to 0 for the first N epochs
-        # so only decoder/heads learn. The encoder param group is index 0
-        # in _create_optimizer(). We store the target LR to restore later.
+        # Encoder freezing for the first N epochs so only the decoder/heads
+        # learn. A proper freeze is three things, not just a zero learning
+        # rate: (1) the encoder LR is set to 0 (its param group is index 0 in
+        # _create_optimizer()), (2) requires_grad is set to False on the
+        # encoder so no gradients or optimizer state accumulate and the
+        # backward pass skips it, and (3) the encoder is kept in eval() mode so
+        # its BatchNorm running statistics and dropout stay frozen. Without (3)
+        # the encoder keeps updating BatchNorm running statistics from the
+        # training batches on every forward pass and so still drifts toward the
+        # training distribution, even at learning rate 0 -- which defeats the
+        # purpose of loading a pretrained, domain-invariant encoder.
+        # _set_model_to_train_mode() re-applies the encoder eval() after every
+        # self.model.train() call so the freeze survives validation passes.
         freeze_encoder_n_epochs = optimizer_config.freeze_encoder_n_epochs
         encoder_target_lr = optimizer_config.learning_rate_encoder
+        self._encoder_frozen = False
         if freeze_encoder_n_epochs > 0:
+            self._encoder_frozen = True
             optimizer.param_groups[0]["lr"] = 0.0
+            for encoder_param in self.model.feature_extractor.parameters():
+                encoder_param.requires_grad = False
             logging.info(
-                f"Encoder frozen for the first {freeze_encoder_n_epochs} epoch(s). "
-                f"Encoder LR will be restored to {encoder_target_lr} at epoch "
+                f"Encoder frozen (learning rate 0, requires_grad False, "
+                f"BatchNorm and dropout in eval) for the first "
+                f"{freeze_encoder_n_epochs} epoch(s). It will be unfrozen and "
+                f"its learning rate restored to {encoder_target_lr} at epoch "
                 f"{freeze_encoder_n_epochs}."
             )
 
@@ -158,7 +174,7 @@ class Pose2p5DPipeline:
             )
 
         # Training loop
-        self.model.train()
+        self._set_model_to_train_mode()
         # Number of consecutive batches that had no in-frame x-y keypoints. A
         # few scattered empty batches (e.g. a clip where the fly's legs leave
         # the crop) are tolerated and only logged; a long run of them means the
@@ -166,9 +182,15 @@ class Pose2p5DPipeline:
         # training is aborted rather than silently wasting an epoch on it.
         consecutive_empty_batches = 0
         for epoch_idx in range(n_epochs):
-            # Unfreeze encoder when warm-up period is over
+            # Unfreeze encoder when the warm-up period is over: restore
+            # gradients, the encoder learning rate, and (via
+            # _set_model_to_train_mode) train mode so BatchNorm resumes updating.
             if epoch_idx == freeze_encoder_n_epochs and freeze_encoder_n_epochs > 0:
                 optimizer.param_groups[0]["lr"] = encoder_target_lr
+                for encoder_param in self.model.feature_extractor.parameters():
+                    encoder_param.requires_grad = True
+                self._encoder_frozen = False
+                self._set_model_to_train_mode()
                 logging.info(
                     f"Encoder unfrozen at epoch {epoch_idx}. "
                     f"Encoder LR set to {encoder_target_lr}."
@@ -464,7 +486,7 @@ class Pose2p5DPipeline:
                     total_loss_dict[key] += loss.item()
 
         clear_memory_cache()
-        self.model.train()
+        self._set_model_to_train_mode()
         n_steps_iterated = step_idx + 1
         avg_losses = {k: v / n_steps_iterated for k, v in total_loss_dict.items()}
         return avg_losses, (val_frames_viz, val_gt_xy_viz, val_pred_xy_viz)
@@ -491,6 +513,22 @@ class Pose2p5DPipeline:
             k: v.to(input_device) if isinstance(v, torch.Tensor) else v
             for k, v in pred_dict.items()
         }
+
+    def _set_model_to_train_mode(self) -> None:
+        """Put the model in train mode, keeping the feature extractor frozen
+        when ``self._encoder_frozen`` is set.
+
+        ``self.model.train()`` recursively flips every submodule -- including
+        the feature extractor -- back to train mode, which re-enables BatchNorm
+        running-statistic updates and dropout inside the encoder. When the
+        encoder is frozen we immediately return it to eval() so that a frozen
+        encoder behaves exactly as it did at pretraining time and does not
+        drift via BatchNorm toward the training distribution. Use this in the
+        training loop in place of calling ``self.model.train()`` directly.
+        """
+        self.model.train()
+        if getattr(self, "_encoder_frozen", False):
+            self.model.feature_extractor.eval()
 
     def _create_optimizer(
         self, optimizer_config: config.OptimizerConfig

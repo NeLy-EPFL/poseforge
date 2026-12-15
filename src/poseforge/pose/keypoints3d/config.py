@@ -267,9 +267,15 @@ class OptimizerConfig(SerializableDataClass):
     # Weight decay for AdamW optimizer
     weight_decay: float = 1e-5
     # Number of epochs to keep the feature extractor (encoder) frozen at the
-    # start of training. During these epochs the encoder LR is set to 0 so
-    # only the decoder and heads learn. After this warm-up, the encoder LR is
-    # restored to `learning_rate_encoder`. Set to 0 to disable (default).
+    # start of training, so only the decoder and heads learn. During these
+    # epochs the encoder is fully frozen: its learning rate is set to 0, its
+    # parameters have requires_grad=False, and it is kept in eval() mode so its
+    # BatchNorm running statistics and dropout stay frozen (otherwise the
+    # encoder would still drift toward the training distribution via BatchNorm,
+    # even at learning rate 0). After this warm-up the encoder is unfrozen and
+    # its learning rate restored to `learning_rate_encoder`. Set equal to the
+    # total number of epochs to freeze the encoder for the entire run, or to 0
+    # to disable (default).
     freeze_encoder_n_epochs: int = 0
 
 
