@@ -1,0 +1,65 @@
+#!/bin/bash -l
+
+# Step 1 of the low-resolution keypoints3d campaign (CPU only).
+#
+# Downscales the existing 912 atomic batches (8 CUT variants each) to 256x256
+# without going back to the styled videos: frames are resized with INTER_AREA,
+# keypoint xy are scaled by 256/912 (depth untouched), segmentation maps are
+# resized nearest-neighbour, and every other label is copied. The directory
+# layout and file names are mirrored, so the per-trial paths used by the
+# training jobs stay the same apart from the root.
+#
+# Resumable: rerunning skips every atomic batch already written, so if this
+# times out just sbatch it again.
+#
+# Next: contrastive_256_job.run, then job.run.
+
+#SBATCH --job-name resize_atomic_batches_256
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 36
+#SBATCH --mem 200GB
+#SBATCH --time 12:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_lowres_training/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+# One ffmpeg decoder + encoder per worker; keep the descriptor limit generous.
+ulimit -n "$(ulimit -Hn)"
+
+cd $HOME/poseforge
+
+atomic_batches_root="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125"
+input_dir="$atomic_batches_root/atomic_batches_912"
+output_dir="$atomic_batches_root/atomic_batches_256_resized_from_912"
+
+# Leave a few cores for ffmpeg's own threads and the filesystem.
+n_jobs=32
+
+echo "Resize starting at $(date)"
+
+python -u src/poseforge/pose/contrast/scripts/resize_atomic_batches.py \
+    --input-dir "$input_dir" \
+    --output-dir "$output_dir" \
+    --source-image-size 912 912 \
+    --target-image-size 256 256 \
+    --n-jobs $n_jobs \
+    --logging-interval 500
+
+echo "Resize ends at $(date)"
+
+# Sanity check: same number of videos and labels files on both sides.
+for pattern in "atomicbatch*_frames.mp4" "atomicbatch*_labels.h5"; do
+    n_input=$(find "$input_dir" -name "$pattern" | wc -l)
+    n_output=$(find "$output_dir" -name "$pattern" | wc -l)
+    echo "$pattern: input $n_input | output $n_output"
+    if [ "$n_input" -ne "$n_output" ]; then
+        echo "WARNING: counts differ; resubmit this job to finish the remaining batches."
+    fi
+done

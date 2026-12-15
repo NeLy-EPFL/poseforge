@@ -1,0 +1,85 @@
+#!/bin/bash -l
+
+# Step 2 of the low-resolution keypoints3d campaign: contrastive pretraining on
+# the 256x256 atomic batches (made by resize_atomic_batches.run), H100.
+#
+# Same recipe as contrastive_pretraining_912_training/fullframe912_4variants_h100.run
+# (full frame, top-4 CUT variants, ImageNet init, InfoNCE temperature 0.1, same
+# validation trial) but at 256 px. A 256 frame has ~12.7x fewer pixels than a
+# 912 frame, so the H100 that held 96 frames x 4 variants at 912 should hold
+# roughly 1024 frames x 4 variants = 4096 images per step here. More frames per
+# step = more InfoNCE negatives. If this OOMs, drop to 768 (then 512).
+#
+# Because a 10x larger batch also means ~10x fewer steps per epoch:
+#   * learning rate is raised from 3e-5 by square-root batch scaling
+#     (3e-5 x sqrt(1024 / 96) ~= 1e-4),
+#   * the validation / checkpoint intervals are shortened accordingly.
+# The last step of every epoch is always checkpointed, which is what job.run
+# picks up.
+
+#SBATCH --job-name contr256_4var_h100
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_lowres_training/output_%x.log
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+# Raise the open-file and process soft limits to their hard maximum (one ffmpeg
+# subprocess per atomic batch across the data-loader workers; see the 912 job).
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+echo "Open-file limit (soft/hard): $(ulimit -Sn)/$(ulimit -Hn); process limit: $(ulimit -Su)/$(ulimit -Hu)"
+
+cd $HOME/poseforge
+echo "Training starting at $(date)"
+
+trial_name="$SLURM_JOB_NAME"
+
+atomic_base="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_256_resized_from_912"
+out_dir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261214_lowres/$trial_name"
+
+# Hold out one trial for validation; train on all the others (same split as 912).
+val_trial="BO_Gal4_fly1_trial002"
+train_dirs=()
+for d in "$atomic_base"/*/; do
+    d="${d%/}"
+    if [ "$(basename "$d")" != "$val_trial" ]; then
+        train_dirs+=("$d")
+    fi
+done
+echo "Train trials: ${#train_dirs[@]}; val trial: $val_trial"
+
+python -u src/poseforge/pose/contrast/scripts/run_contrastive_pretraining.py \
+    --n-epochs 10 \
+    --seed 42 \
+    --model-architecture-config.projection-head-hidden-dim 512 \
+    --model-architecture-config.projection-head-output-dim 256 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --loss-config.info-nce-temperature 0.1 \
+    --training-data-config.train-data-dirs "${train_dirs[@]}" \
+    --training-data-config.val-data-dirs "$atomic_base/$val_trial" \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 4 \
+    --training-data-config.train-batch-size 1024 \
+    --training-data-config.val-batch-size 256 \
+    --training-data-config.image-size 256 256 \
+    --training-data-config.n-workers 14 \
+    --optimizer-config.adam-lr 1e-4 \
+    --optimizer-config.adam-weight-decay 1e-4 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 5 \
+    --training-artifacts-config.checkpoint-interval 50 \
+    --training-artifacts-config.validation-interval 25 \
+    --training-artifacts-config.n-batches-per-validation 25
+
+echo "Training ends at $(date)"

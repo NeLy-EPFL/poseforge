@@ -1,0 +1,99 @@
+#!/bin/bash -l
+
+# Step 3 of the low-resolution keypoints3d campaign: keypoints3d training at
+# 256x256 on top of the 256 contrastive encoder (contrastive_256_job.run).
+#
+# Same setup as keypoints3d_training/job.run (same train / validation trials,
+# 2 variants, 30 epochs) except:
+#   * the 256 atomic batches (resize_atomic_batches.run),
+#   * the 256 contrastive feature extractor: by default the last checkpoint of
+#     its final epoch is picked automatically (override the two variables
+#     below to pin a specific one),
+#   * batch of 128 frames (x 2 variants) instead of 32, since 256 frames are
+#     ~12.7x cheaper than 912 ones.
+# Heatmap sigma keeps its default (2.0 in heatmap pixels), i.e. it is now
+# relatively wider compared with the fly than at 912.
+
+#SBATCH --job-name keypoints3d_lowres256
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_lowres_training/output_%x.log
+
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge-flygymv2
+
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+cd $HOME/poseforge
+
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261125/atomic_batches_256_resized_from_912"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261214_lowres256"
+
+feature_extractor_basedir="/work/upramdya/stimpfli/poseforge/style_transfer/contrastive_pretraining_20261214_lowres/contr256_4var_h100"
+training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
+# Leave both empty to use the last checkpoint of the last epoch, or set them
+# (e.g. "epoch009" and "step000150") to pin one.
+contrastive_pretraining_epoch=""
+contrastive_pretraining_local_step=""
+
+if [ -n "$contrastive_pretraining_epoch" ] && [ -n "$contrastive_pretraining_local_step" ]; then
+    feature_extractor_weights="${feature_extractor_basedir}/checkpoints/checkpoint_${contrastive_pretraining_epoch}_${contrastive_pretraining_local_step}.feature_extractor.pth"
+else
+    feature_extractor_weights=$(ls "${feature_extractor_basedir}"/checkpoints/checkpoint_epoch*_step*.feature_extractor.pth 2>/dev/null | sort | tail -n 1)
+fi
+if [ ! -f "$feature_extractor_weights" ]; then
+    echo "ERROR: no contrastive feature extractor found under ${feature_extractor_basedir}/checkpoints"
+    exit 1
+fi
+echo "Feature extractor: $feature_extractor_weights"
+
+echo "Training starting at $(date)"
+
+python -u $training_cli_path \
+    --n-epochs 30 \
+    --model-weights-config.feature-extractor-weights "$feature_extractor_weights" \
+    --training-data-config.train-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 256 256 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 128 \
+    --training-data-config.val-batch-size 128 \
+    --training-data-config.num-workers 12 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 250 \
+    --training-artifacts-config.validation-interval 250 \
+    --training-artifacts-config.n-batches-per-validation 40
+
+echo "Training ends at $(date)"
