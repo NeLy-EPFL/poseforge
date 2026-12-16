@@ -63,11 +63,29 @@ class SimulatedDataSequence:
         self._video_frame_size = metadata.frame_size  # raw video (may be codec-padded)
         self.fps = metadata.fps
 
-        # If original_image_size was not provided manually, extract it from the segmentation labels
-        if self.original_image_size is None and simulated_labels_path is not None:
+        # Read the label geometry once: image size (if not given) and frame count.
+        if simulated_labels_path is not None:
             with h5py.File(simulated_labels_path, "r") as ds:
                 seg_shape = ds["postprocessed"]["segmentation_labels"].shape
+            # If original_image_size was not provided manually, extract it from the
+            # segmentation labels.
+            if self.original_image_size is None:
                 self.original_image_size = (seg_shape[1], seg_shape[2])
+            # The labels must have exactly one entry per video frame, or
+            # read_simulated_labels pairs video frame i with a different simulation
+            # frame. This catches a strided video served against an unstrided (or
+            # differently strided) labels h5 -- the silent desync that mislabels atomic
+            # batches when the video and label paths point at different trees.
+            if seg_shape[0] != self.n_frames:
+                raise ValueError(
+                    f"Frame-count mismatch for '{sim_name}': the video has "
+                    f"{self.n_frames} frames but the labels h5 has {seg_shape[0]}.\n"
+                    f"  video : {self.synthetic_video_paths[0]}\n"
+                    f"  labels: {simulated_labels_path}\n"
+                    "These must come from the same (equally strided) tree, or image "
+                    "frame i and label frame i are different simulation frames. Check "
+                    "the label source path (e.g. nmf_sim_rendering_basedir)."
+                )
 
         # If there's a mismatch between the original image size and the video frame size,
         # we assume it is due to FFMPEG padding the output video to a multiple of 16.
