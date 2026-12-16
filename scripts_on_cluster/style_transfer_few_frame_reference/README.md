@@ -65,10 +65,29 @@ sbatch train.run few_frame_reference_10frames
 sbatch train.run few_frame_reference_1frame 1.15
 ```
 
+**5. Texture variants** (against wiggly texture; each changes one thing):
+
+```bash
+sbatch train.run few_frame_reference_10frames auto large_model
+sbatch train.run few_frame_reference_10frames auto discriminator_augmentation
+```
+
+- `large_model`: generator and discriminator widths 32 (generator 0.8 M → 7.9 M parameters;
+  learning rate 0.0002) instead of SinCUT's single-image sizes (10 and 8, 0.002). Widths 64 would be 31 M parameters and risk the 24 h limit.
+- `discriminator_augmentation`: DiffAugment (random translation + cutout, the same
+  kind for real and generated crops) on the discriminator inputs only. The
+  generator's inputs and outputs are untouched, so the learned style is still the
+  real fly's; the discriminator just cannot memorise the few real frames.
+
+Run them on the 1-frame dataset too (`... few_frame_reference_1frame 1.15 <variant>`)
+once the 10-frame results show which one helps.
+
 ## What to watch
 
 - **Discriminator memorization** (only 1–10 real images): D losses collapsing, or
-  the same real patch pattern stamped everywhere. R1 and rotation help.
+  the same real patch pattern stamped everywhere. With the non-saturating GAN loss,
+  `D_fake` near 0 means the discriminator spots every fake; ln 2 ≈ 0.69 means it
+  cannot tell. R1, rotation and the `discriminator_augmentation` variant help.
 - **Compare arms** on the same held-out synthetic frames: by eye, and by the
   downstream pose error on real flies.
 
