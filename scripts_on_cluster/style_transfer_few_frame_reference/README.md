@@ -1,0 +1,76 @@
+# Few-frame-reference style transfer
+
+Learn the texture of **one real fly** from a handful of hand-labelled frames, and map
+it onto all synthetic NeuroMechFly renders. Texture was the quality bottleneck; with
+one fly's appearance as the target and anatomy-matched crop pairs, texture is the
+only thing the discriminator can tell apart.
+
+- **Real domain (B):** labelled frames of `G251xCI80_refocus_young_fly000`
+  (trial001: 2143 2473 4545 4665 5053; trial002: 2855 3177 4077 4507 6397), with the
+  30 leg joints (6 legs × ThC, CTr, FTi, TiTa, Claw) labelled on each (trial001 4545: RF and RH were swapped at labelling and corrected
+  on 2026-12-16; the originals are kept as `keypoint_labels.before_rf_rh_swap.*`).
+- **Synthetic domain (A):** the existing `aymanns2022_multiprior_spotlight_dataset`
+  (`trainA`, masks, and `annotations/trainA_bodyparts.npz`), symlinked, not copied.
+
+## How crops are paired (`--keypoint_matched_crop`, CUT fork)
+
+1. The synthetic crop center is sampled on the synthetic fly mask.
+2. **Leg crop** (center within 30 px of a leg segment): the real crop goes on the
+   same leg, same segment, same fraction along it, same offset from it.
+3. **Body crop** (head, thorax, wings, abdomen): the center keeps its offset from the
+   thorax-coxa (ThC) centroid. ThC joints are fixed on the body and both flies are
+   aligned, so only a shift is taken per frame pair, plus one global body scale
+   (real fly ≈ 1.15× the rendered one in pixels; estimated from front-to-hind ThC
+   distances, confirmed by head position). No per-pair scale or rotation.
+4. **Mirror augmentation:** CUT's random left-right flip stays on; both crops of a
+   pair flip together (flies are bilaterally symmetric, and the match is kept).
+   Both crops also share the ±10° rotation. Native pixel scale, no curriculum.
+
+## Steps
+
+**0. Code.** The matching lives in the CUT fork
+(`contrastive-unpaired-translation`: `cut/data/base_dataset.py`,
+`cut/data/unaligned_dataset.py`, `cut/options/base_options.py`) and in
+`train_cut_model.py` here. Commit both repos and pull them on the cluster.
+
+**1. Reference frames → cluster.** Copy the local folder (frames.npz, keypoint_labels.npz):
+
+```bash
+rsync -av ~/Downloads/few_frame_style_reference/frames.npz ~/Downloads/few_frame_style_reference/keypoint_labels.npz <cluster>:/work/upramdya/stimpfli/poseforge/data/few_frame_style_reference/G251xCI80_refocus_young_fly000/
+```
+
+**2. Check the synthetic keypoints exist** (made for the E3 leg-joint models):
+`$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset/annotations/trainA_bodyparts.npz`.
+If missing, run `../style_transfer_training/20261130_campaign/mask_prep/extract_bodypart_annotations.run`.
+
+**3. Build the datasets** (CPU, a minute each):
+
+```bash
+sbatch build_dataset.run few_frame_reference_10frames
+sbatch build_dataset.run few_frame_reference_1frame G251xCI80_refocus_young_fly000_trial002_frame_000002855
+```
+
+Frame trial002 2855 is the single-frame reference: its legs are very asymmetric, so it
+shows many different leg poses.
+
+The builder converts the real frames from the video's limited range (16–235) to
+full range, which is how the existing real-domain images are stored, and refuses to
+run if under 90% of `trainA` has synthetic keypoints.
+
+**4. Train** (H100, ≤ 24 h):
+
+```bash
+sbatch train.run few_frame_reference_10frames
+# read "body scale B/A = ..." in its log, then give the 1-frame arm the same value:
+sbatch train.run few_frame_reference_1frame 1.15
+```
+
+## What to watch
+
+- **Discriminator memorization** (only 1–10 real images): D losses collapsing, or
+  the same real patch pattern stamped everywhere. R1 and rotation help.
+- **Compare arms** on the same held-out synthetic frames: by eye, and by the
+  downstream pose error on real flies.
+
+Data loading is ~36 ms per sample per worker (rotation is applied to a window
+around each crop only), so 16 workers give ~440 samples/s.

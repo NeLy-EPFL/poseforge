@@ -1,0 +1,48 @@
+#!/bin/bash -l
+
+# CPU job: build a few-frame-reference CUT dataset.
+# Usage:  sbatch build_dataset.run <dataset_name> [frame_name ...]
+#   sbatch build_dataset.run few_frame_reference_10frames
+#   sbatch build_dataset.run few_frame_reference_1frame G251xCI80_refocus_young_fly000_trial002_frame_000002855
+#
+# Synthetic side: symlinked from SOURCE_DATASET (trainA/testA, their masks, and
+# annotations/trainA_bodyparts.npz). Real side: the labelled reference frames in
+# REFERENCE_DIR (frames.npz + keypoint_labels.npz), optionally restricted to the
+# frame names given after the dataset name. See README.md.
+
+#SBATCH --job-name st_few_frame_dataset
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 2
+#SBATCH --mem 16GB
+#SBATCH --time 1:00:00
+#SBATCH --partition=standard
+#SBATCH --qos=serial
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/style_transfer_few_frame_reference/output_%x_%j.log
+
+set -euo pipefail
+
+DATASET_NAME="${1:?usage: sbatch build_dataset.run <dataset_name> [frame_name ...]}"
+shift
+KEEP_FRAMES=("$@")
+
+SOURCE_DATASET="$WORK/$USER/poseforge/style_transfer_datasets/nmf/aymanns2022_multiprior_spotlight_dataset"
+REFERENCE_DIR="$WORK/$USER/poseforge/data/few_frame_style_reference/G251xCI80_refocus_young_fly000"
+OUTPUT_DIR="$WORK/$USER/poseforge/style_transfer_datasets/nmf/${DATASET_NAME}"
+
+echo "Hello from $(hostname)"
+conda activate poseforge
+cd "/home/$USER/poseforge"
+
+KEEP_ARGS=()
+if [ ${#KEEP_FRAMES[@]} -gt 0 ]; then
+    KEEP_ARGS=(--keep-frames "${KEEP_FRAMES[@]}")
+fi
+
+python -u -m poseforge.style_transfer.scripts.build_few_frame_reference_dataset \
+    --source-dataset-dir "$SOURCE_DATASET" \
+    --reference-dir "$REFERENCE_DIR" \
+    --output-dir "$OUTPUT_DIR" \
+    ${KEEP_ARGS[@]:+"${KEEP_ARGS[@]}"}
+
+echo "Done at $(date)"

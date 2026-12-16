@@ -115,6 +115,9 @@ if __name__ == "__main__":
     # netG(real_A) for a preview grid and never reads A_mask, so clear it and let
     # the dataset fall back to the phase-aware default (testA_mask, if present).
     val_opt.a_mask_dirname = None
+    # Same reason for --keypoint_matched_crop: it would need test-split keypoint
+    # files, but the preview only uses real_A, so validation crops without it.
+    val_opt.keypoint_matched_crop = False
     val_opt.serial_batches = True
     val_opt.no_flip = True
     val_opt.batch_size = VAL_MAX_SAMPLES
