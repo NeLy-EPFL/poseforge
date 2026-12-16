@@ -117,7 +117,14 @@ if __name__ == "__main__":
     val_opt.a_mask_dirname = None
     # Same reason for --keypoint_matched_crop: it would need test-split keypoint
     # files, but the preview only uses real_A, so validation crops without it.
-    val_opt.keypoint_matched_crop = False
+    if opt.keypoint_matched_crop:
+        val_opt.keypoint_matched_crop = False
+        # Without matching, the loader would fall back to the run's --preprocess,
+        # which for SinCUT is zoom_and_patch: it needs patch parameters only the
+        # single-image dataset provides, and crashed the first validation pass.
+        # Translate whole frames instead (the generator is fully convolutional).
+        val_opt.foreground_crop = False
+        val_opt.preprocess = "none"
     val_opt.serial_batches = True
     val_opt.no_flip = True
     val_opt.batch_size = VAL_MAX_SAMPLES
