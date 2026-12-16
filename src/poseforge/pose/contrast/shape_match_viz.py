@@ -47,14 +47,24 @@ def _to_display(image: np.ndarray, size: int = 220) -> np.ndarray:
 
 
 def _leg_overlay(real_mask: np.ndarray, synth_mask: np.ndarray, config) -> np.ndarray:
-    """Canonical leg maps overlaid: real magenta, synthetic green, agreement white."""
+    """Canonical leg maps overlaid: real magenta, synthetic green, agreement white.
+
+    Each leg map is normalized INDEPENDENTLY to its own maximum. Real legs render
+    longer and blobbier than synthetic ones, so a shared normalization let the
+    brighter real map wash the synthetic (green) map out -- which read as "the
+    green does not match the synthetic frame" even when the match was fine. With
+    per-map normalization, green is a faithful rendering of the top-1 synthetic
+    frame's own descriptor-legs (the exact leg map the cosine was computed on).
+    """
     real_legs = canonical_leg_map(real_mask, config)
     synth_legs = canonical_leg_map(synth_mask, config)
+    real_legs = real_legs / max(float(real_legs.max()), 1e-6)
+    synth_legs = synth_legs / max(float(synth_legs.max()), 1e-6)
     rgb = np.zeros((config.canvas_size, config.canvas_size, 3), np.float32)
     rgb[..., 0] = real_legs   # red
     rgb[..., 2] = real_legs   # + blue => magenta (real)
     rgb[..., 1] = synth_legs  # green (synthetic)
-    return np.clip(rgb / max(rgb.max(), 1e-6), 0, 1)
+    return np.clip(rgb, 0.0, 1.0)
 
 
 def _gather_real_entries(real_batches_dirs: list[str]) -> list[tuple[str, str, int]]:
@@ -78,10 +88,16 @@ def build_shape_match_figure(
     top_k: int = 5,
     seed: int = 0,
     config: ShapeMatchingConfig | None = None,
+    extra_caption: str | None = None,
 ) -> plt.Figure:
     """Gallery figure: each row = one real frame, its top-k synthetic matches, and
     the top-1 canonical leg overlay. Returns a matplotlib Figure (caller saves or
-    logs it)."""
+    logs it).
+
+    Args:
+        extra_caption: optional extra line stamped under the figure, e.g. the
+            matched-vs-random separation metric from the standalone montage.
+    """
     config = config or ShapeMatchingConfig()
     base = Path(synthetic_atomic_base)
     entries = _gather_real_entries(real_batches_dirs)
@@ -95,6 +111,7 @@ def build_shape_match_figure(
         len(chosen), top_k + 2, figsize=(2.0 * (top_k + 2), 2.1 * len(chosen))
     )
     axes = np.atleast_2d(axes)
+    top1_similarities: list[float] = []
     for row, entry_index in enumerate(chosen):
         mp4_path, h5_path, frame_in_batch = entries[entry_index]
         reader = imageio.get_reader(mp4_path)
@@ -104,6 +121,8 @@ def build_shape_match_figure(
             real_mask = (h5_file["accurate_mask"][frame_in_batch] > 0).astype(np.uint8)
             match_ids = h5_file["shape_match_synthetic_index"][frame_in_batch][:top_k]
             match_sims = h5_file["shape_match_similarity"][frame_in_batch][:top_k]
+        if len(match_sims) > 0:
+            top1_similarities.append(float(match_sims[0]))
 
         axes[row, 0].imshow(_to_display(real_image))
         axes[row, 0].set_title("REAL", fontsize=9, color="magenta")
@@ -131,10 +150,19 @@ def build_shape_match_figure(
 
     for ax in axes.ravel():
         ax.axis("off")
+    if top1_similarities:
+        similarity_summary = (
+            f" | top-1 cosine over shown rows: mean {np.mean(top1_similarities):.2f}, "
+            f"median {np.median(top1_similarities):.2f}"
+        )
+    else:
+        similarity_summary = ""
     fig.suptitle(
         "Shape matches: REAL (magenta) vs top-k synthetic by leg-shape cosine. "
-        "Right column = canonical leg overlay (agreement -> white).",
+        "Right column = canonical leg overlay (agreement -> white)." + similarity_summary,
         fontsize=11,
     )
-    fig.tight_layout()
+    if extra_caption:
+        fig.text(0.5, 0.005, extra_caption, ha="center", va="bottom", fontsize=9)
+    fig.tight_layout(rect=(0, 0.02, 1, 1) if extra_caption else None)
     return fig
