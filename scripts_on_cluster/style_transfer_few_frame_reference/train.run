@@ -12,8 +12,10 @@
 # wiggly texture):
 #   baseline                    SinCUT single-image settings: generator width 10,
 #                               discriminator width 8, learning rate 0.002.
-#   large_model                 ~10x the capacity: widths 32 and 32, learning
-#                               rate 0.0002 (0.002 is too aggressive for that size).
+#   large_model                 Generator width 64 (0.8 M -> 31 M parameters).
+#                               Discriminator stays at width 8 so it does not
+#                               gain capacity to memorise the few real frames;
+#                               learning rate stays 0.002 (StyleGAN2's own).
 #   discriminator_augmentation  Baseline + DiffAugment (random translation and
 #                               cutout, identical for real and generated crops) on
 #                               the discriminator inputs only, so it cannot
@@ -51,7 +53,7 @@ case "$VARIANT" in
     baseline)
         VARIANT_ARGS=() ;;
     large_model)
-        VARIANT_ARGS=(--ngf 32 --ndf 32 --lr 0.0002) ;;
+        VARIANT_ARGS=(--ngf 64) ;;
     discriminator_augmentation)
         VARIANT_ARGS=(--discriminator_augmentation translation,cutout) ;;
     *)

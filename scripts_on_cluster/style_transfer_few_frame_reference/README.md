@@ -72,8 +72,10 @@ sbatch train.run few_frame_reference_10frames auto large_model
 sbatch train.run few_frame_reference_10frames auto discriminator_augmentation
 ```
 
-- `large_model`: generator and discriminator widths 32 (generator 0.8 M → 7.9 M parameters;
-  learning rate 0.0002) instead of SinCUT's single-image sizes (10 and 8, 0.002). Widths 64 would be 31 M parameters and risk the 24 h limit.
+- `large_model`: generator width 64 instead of SinCUT's 10 (0.8 M → 31 M
+  parameters), to test whether the wiggles come from too small a generator. The
+  discriminator keeps SinCUT's width 8, so it gains no capacity to memorise the few
+  real frames, and the learning rate stays 0.002.
 - `discriminator_augmentation`: DiffAugment (random translation + cutout, the same
   kind for real and generated crops) on the discriminator inputs only. The
   generator's inputs and outputs are untouched, so the learned style is still the
