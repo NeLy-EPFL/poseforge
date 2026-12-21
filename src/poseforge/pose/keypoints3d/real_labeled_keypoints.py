@@ -71,9 +71,29 @@ class RealLabeledKeypointDataset(Dataset):
     def __len__(self) -> int:
         return len(self.frame_names)
 
+    def _resolve_image_path(self, name: str) -> Path:
+        """Find the image file for a frame name, tolerating an extension
+        mismatch between the npz (which may store e.g. ``.jpg``) and the files
+        on disk (which may be e.g. ``.png``). The filename stem is authoritative.
+        """
+        direct = self.images_dir / name
+        if direct.is_file():
+            return direct
+        stem = Path(name).stem
+        for extension in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
+            for candidate in (
+                self.images_dir / f"{stem}{extension}",
+                self.images_dir / f"{stem}{extension.upper()}",
+            ):
+                if candidate.is_file():
+                    return candidate
+        raise FileNotFoundError(
+            f"No image file for frame '{name}' (stem '{stem}') in {self.images_dir}."
+        )
+
     def __getitem__(self, index: int) -> tuple[torch.Tensor, torch.Tensor]:
         name = str(self.frame_names[index])
-        image = Image.open(self.images_dir / name).convert("RGB")
+        image = Image.open(self._resolve_image_path(name)).convert("RGB")
         original_width, original_height = image.size
         target_height, target_width = self.input_image_size
         if (original_width, original_height) != (target_width, target_height):

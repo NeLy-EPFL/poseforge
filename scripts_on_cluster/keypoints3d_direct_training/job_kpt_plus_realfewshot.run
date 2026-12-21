@@ -37,9 +37,11 @@ ulimit -n "$(ulimit -Hn)"
 ulimit -u "$(ulimit -Hu)"
 
 atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261130E3_oldleg/atomic_batches_912_E3"
-# The manually labeled real frames: a keypoint-label npz; the image files it
-# names must live in the same directory (images-dir defaults to the npz parent).
+# The manually labeled real frames: a keypoint-label npz plus the image files it
+# names (here in a trainB/ subdir). The loader matches images by filename stem,
+# so a .jpg name in the npz still resolves to the .png on disk.
 real_labels_npz="/work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/few_frame_reference_10frames/trainB_keypoint_labels.npz"
+real_images_dir="/work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/few_frame_reference_10frames/trainB"
 out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261130E3_oldleg_direct_kpt_realfewshot"
 training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
 
@@ -80,6 +82,7 @@ python -u $training_cli_path \
     --augmentation-config.domain-randomization-enabled \
     --real-keypoint-supervision-config.enabled \
     --real-keypoint-supervision-config.labels-npz-path "$real_labels_npz" \
+    --real-keypoint-supervision-config.images-dir "$real_images_dir" \
     --real-keypoint-supervision-config.batch-size 8 \
     --real-keypoint-supervision-config.weight 2.0 \
     --training-artifacts-config.output-basedir "$out_dir" \
