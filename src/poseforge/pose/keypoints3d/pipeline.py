@@ -1,3 +1,4 @@
+import json
 import torch
 import logging
 import numpy as np
@@ -17,6 +18,18 @@ from poseforge.pose.data.synthetic import (
     atomic_batches_to_simple_batch,
 )
 from poseforge.pose.keypoints3d import Pose2p5DModel, Pose2p5DLoss
+from poseforge.pose.keypoints3d.keypoint_map_alignment import (
+    SyntheticKeypointBank,
+    keypoint_map_alignment_loss,
+)
+
+
+def _cycle(data_loader: DataLoader):
+    """Yield batches from a loader forever, re-iterating at each epoch end. Used
+    to drive the (shorter) real stream alongside the synthetic training loop."""
+    while True:
+        for batch in data_loader:
+            yield batch
 from poseforge.util.sys import (
     clear_memory_cache,
     check_mixed_precision_status,
@@ -57,6 +70,10 @@ class Pose2p5DPipeline:
         optimizer_config: config.OptimizerConfig,
         artifacts_config: config.TrainingArtifactsConfig,
         augmentation_config: config.AugmentationConfig | None = None,
+        keypoint_map_alignment_config: config.KeypointMapAlignmentConfig | None = None,
+        real_keypoint_supervision_config: (
+            config.RealKeypointSupervisionConfig | None
+        ) = None,
         seed: int = 42,
     ):
         # Set seed for reproducibility
@@ -103,10 +120,53 @@ class Pose2p5DPipeline:
                 domain_rand_aug.train()
                 logging.info(f"Domain randomization enabled: {domain_rand_aug}")
 
-        # Set up training and validation data
-        train_ds, train_loader = self._init_training_dataset_and_dataloader(data_config)
+        # Optional silhouette-anchored keypoint-map alignment (extra real stream).
+        align_config = (
+            keypoint_map_alignment_config
+            if keypoint_map_alignment_config is not None
+            and keypoint_map_alignment_config.enabled
+            else None
+        )
+        synthetic_global_id_lookup = None
+        synthetic_global_id_base = None
+        if align_config is not None:
+            synthetic_global_id_lookup = json.loads(
+                Path(align_config.synthetic_global_id_lookup_path).read_text()
+            )
+            synthetic_global_id_base = Path(align_config.synthetic_bank_base)
+
+        # Set up training and validation data. When alignment is on, the
+        # synthetic stream also carries each frame's descriptor-bank global id,
+        # used to key the GT-keypoint bank.
+        train_ds, train_loader = self._init_training_dataset_and_dataloader(
+            data_config,
+            global_id_lookup=synthetic_global_id_lookup,
+            global_id_base=synthetic_global_id_base,
+        )
         val_ds, val_loader = self._init_validation_dataset_and_dataloader(data_config)
         n_batches_per_epoch = len(train_loader)
+
+        # The real stream (unlabeled real frames + their offline silhouette
+        # matches) and the lazily filled bank of synthetic GT keypoints.
+        keypoint_bank, real_batch_iterator = None, None
+        if align_config is not None:
+            keypoint_bank, real_batch_iterator = self._init_keypoint_map_alignment(
+                data_config, align_config
+            )
+
+        # Optional few-shot real supervision: a small labeled real stream run
+        # with the same supervised loss, cycled every step and up-weighted.
+        real_supervision_config = (
+            real_keypoint_supervision_config
+            if real_keypoint_supervision_config is not None
+            and real_keypoint_supervision_config.enabled
+            else None
+        )
+        real_supervised_iterator = None
+        if real_supervision_config is not None:
+            real_supervised_iterator = self._init_real_supervised_stream(
+                data_config, real_supervision_config
+            )
 
         # Set up logging dir and logger
         log_dir = Path(artifacts_config.output_basedir) / "logs"
@@ -181,6 +241,10 @@ class Pose2p5DPipeline:
         # whole dataset is off-frame (a crop / input_image_size / data bug) and
         # training is aborted rather than silently wasting an epoch on it.
         consecutive_empty_batches = 0
+        # Most recent keypoint-map alignment diagnostics (active fraction, mean
+        # positive/negative cosine), logged at each logging interval when the
+        # alignment term is on.
+        latest_align_metrics = None
         for epoch_idx in range(n_epochs):
             # Unfreeze encoder when the warm-up period is over: restore
             # gradients, the encoder learning rate, and (via
@@ -260,6 +324,87 @@ class Pose2p5DPipeline:
                     # below holds only the actual (tensor) loss terms.
                     n_valid_xy_keypoints = loss_dict.pop("n_valid_xy_keypoints")
                     n_valid_depth_keypoints = loss_dict.pop("n_valid_depth_keypoints")
+
+                    # Silhouette-anchored keypoint-map alignment (optional).
+                    # Refresh the GT-keypoint bank from this synthetic batch (the
+                    # raw, un-augmented poses, keyed by descriptor-bank global
+                    # id), then run the unlabeled real stream and add the InfoNCE
+                    # term pulling each real frame's predicted x-y map toward its
+                    # best silhouette match and away from the in-batch synthetic
+                    # poses. x-y only; depth is untouched by this term.
+                    if keypoint_bank is not None:
+                        synthetic_global_ids = (
+                            sim_data_collapsed["shape_bank_global_id"]
+                            .reshape(-1).long().to(self.device)
+                        )
+                        synthetic_keypoints_xy = keypoint_pos[:, :, :2]
+                        keypoint_bank.update(
+                            synthetic_global_ids, synthetic_keypoints_xy
+                        )
+
+                        real_atomic_frames, real_atomic_sim = next(real_batch_iterator)
+                        real_frames_collapsed, real_sim_collapsed = (
+                            atomic_batches_to_simple_batch(
+                                real_atomic_frames, real_atomic_sim, device=self.device
+                            )
+                        )
+                        real_pred_dict = self.model(real_frames_collapsed)
+                        n_rows, n_cols = real_pred_dict["xy_heatmaps"].shape[-2:]
+                        input_h, input_w = real_frames_collapsed.shape[-2:]
+                        align_loss, latest_align_metrics = keypoint_map_alignment_loss(
+                            real_pred_dict["xy_heatmaps"],
+                            real_sim_collapsed["shape_match_synthetic_index"].long(),
+                            real_sim_collapsed["shape_match_similarity"].float(),
+                            synthetic_keypoints_xy,
+                            keypoint_bank,
+                            scale_xy=(n_cols / input_w, n_rows / input_h),
+                            heatmap_sigma=self.loss_func.heatmap_sigma,
+                            weight=align_config.weight,
+                            infonce_temperature=align_config.infonce_temperature,
+                            min_match_similarity=align_config.min_match_similarity,
+                        )
+                        loss_dict["keypoint_map_align_loss"] = align_loss
+                        loss_dict["total_loss"] = loss_dict["total_loss"] + align_loss
+
+                    # Few-shot real supervision (optional): the same supervised
+                    # keypoint loss on a small labeled real stream, cycled every
+                    # step and up-weighted. Same augmentations as the synthetic
+                    # stream so the scarce labels are seen under varied geometry.
+                    if real_supervised_iterator is not None:
+                        real_sup_frames, real_sup_sim = next(real_supervised_iterator)
+                        real_sup_frames, real_sup_sim = atomic_batches_to_simple_batch(
+                            real_sup_frames, real_sup_sim, device=self.device
+                        )
+                        real_sup_keypoints = self._select_predicted_keypoints(
+                            real_sup_sim["keypoint_pos"]
+                        )
+                        real_sup_xy = real_sup_keypoints[:, :, :2]
+                        real_sup_depth = real_sup_keypoints[:, :, 2]
+                        if scale_crop_aug is not None:
+                            real_sup_frames, real_sup_xy = scale_crop_aug(
+                                real_sup_frames, real_sup_xy
+                            )
+                        if affine_jitter_aug is not None:
+                            real_sup_frames, real_sup_xy = affine_jitter_aug(
+                                real_sup_frames, real_sup_xy
+                            )
+                        if domain_rand_aug is not None:
+                            real_sup_frames = domain_rand_aug(real_sup_frames)
+                        real_sup_pred = self.model(real_sup_frames)
+                        real_sup_loss_dict = self.loss_func(
+                            real_sup_pred,
+                            xy_labels=real_sup_xy,
+                            depth_labels=real_sup_depth,
+                            bin_values=self.model.depth_bin_centers,
+                        )
+                        real_sup_loss_dict.pop("n_valid_xy_keypoints", None)
+                        real_sup_loss_dict.pop("n_valid_depth_keypoints", None)
+                        real_supervised_loss = real_sup_loss_dict["total_loss"]
+                        loss_dict["real_supervised_loss"] = real_supervised_loss
+                        loss_dict["total_loss"] = (
+                            loss_dict["total_loss"]
+                            + real_supervision_config.weight * real_supervised_loss
+                        )
 
                     # Check if float16 is used
                     if epoch_idx == 0 and step_idx == 0:
@@ -346,6 +491,12 @@ class Pose2p5DPipeline:
                             "train/heatmap_sigma_px", self.loss_func.heatmap_sigma,
                             global_step,
                         )
+                    if latest_align_metrics is not None:
+                        global_step = epoch_idx * n_batches_per_epoch + step_idx
+                        for metric_name, metric_value in latest_align_metrics.items():
+                            writer.add_scalar(
+                                f"train/align/{metric_name}", metric_value, global_step
+                            )
 
                 # Run validation
                 if (
@@ -581,7 +732,11 @@ class Pose2p5DPipeline:
         return optimizer
 
     @staticmethod
-    def _init_training_dataset_and_dataloader(data_config: config.TrainingDataConfig):
+    def _init_training_dataset_and_dataloader(
+        data_config: config.TrainingDataConfig,
+        global_id_lookup: dict[str, int] | None = None,
+        global_id_base: Path | None = None,
+    ):
         return init_atomic_dataset_and_dataloader(
             data_dirs=data_config.train_data_dirs,
             atomic_batch_n_samples=data_config.atomic_batch_n_samples,
@@ -597,7 +752,86 @@ class Pose2p5DPipeline:
             pin_memory=True,
             drop_last=True,
             dust_augmentation_config=data_config.dust_augmentation_config,
+            global_id_lookup=global_id_lookup,
+            global_id_base=global_id_base,
         )
+
+    def _init_keypoint_map_alignment(
+        self,
+        data_config: config.TrainingDataConfig,
+        align_config: config.KeypointMapAlignmentConfig,
+    ) -> tuple[SyntheticKeypointBank, "object"]:
+        """Build the GT-keypoint bank and the (infinitely cycled) real data
+        loader for the keypoint-map alignment term.
+
+        The bank size and the global-id space come from the offline synthetic
+        descriptor bank (Stage A); the real atomic batches carry the top-k
+        silhouette matches that index into it.
+        """
+        bank_archive = np.load(align_config.synthetic_bank_path, allow_pickle=True)
+        bank_size = int(bank_archive["descriptors"].shape[0])
+        keypoint_bank = SyntheticKeypointBank(
+            n_synthetic=bank_size,
+            n_keypoints=self.model.n_predicted_keypoints,
+            device=self.device,
+        )
+
+        # Real atomic batches: single variant, unlabeled (no keypoints), carrying
+        # the offline top-k shape matches used to pick each frame's positive.
+        _, real_loader = init_atomic_dataset_and_dataloader(
+            data_dirs=align_config.real_data_dirs,
+            atomic_batch_n_samples=data_config.atomic_batch_n_samples,
+            atomic_batch_n_variants=1,
+            input_image_size=data_config.input_image_size,
+            batch_size=align_config.real_batch_size,
+            load_keypoint_positions=False,
+            shuffle=True,
+            n_workers=data_config.num_workers,
+            n_channels=3,
+            pin_memory=True,
+            drop_last=True,
+            extra_label_keys=[
+                "shape_match_synthetic_index",
+                "shape_match_similarity",
+            ],
+        )
+        logging.info(
+            "Keypoint-map alignment enabled: GT-keypoint bank size %d, "
+            "%d real atomic batches (weight %.3g, temperature %.3g).",
+            bank_size,
+            len(real_loader.dataset),
+            align_config.weight,
+            align_config.infonce_temperature,
+        )
+        return keypoint_bank, _cycle(real_loader)
+
+    def _init_real_supervised_stream(
+        self,
+        data_config: config.TrainingDataConfig,
+        real_config: config.RealKeypointSupervisionConfig,
+    ) -> "object":
+        """Build the (infinitely cycled) few-shot real labeled data loader for
+        the extra supervised term."""
+        _, real_loader = init_atomic_dataset_and_dataloader(
+            data_dirs=real_config.data_dirs,
+            atomic_batch_n_samples=real_config.atomic_batch_n_samples,
+            atomic_batch_n_variants=1,
+            input_image_size=data_config.input_image_size,
+            batch_size=real_config.batch_size,
+            load_keypoint_positions=True,
+            shuffle=True,
+            n_workers=data_config.num_workers,
+            n_channels=3,
+            pin_memory=True,
+            drop_last=True,
+        )
+        logging.info(
+            "Real supervised stream enabled: %d real labeled atomic batches "
+            "(weight %.3g).",
+            len(real_loader.dataset),
+            real_config.weight,
+        )
+        return _cycle(real_loader)
 
     @staticmethod
     def _init_validation_dataset_and_dataloader(data_config: config.TrainingDataConfig):

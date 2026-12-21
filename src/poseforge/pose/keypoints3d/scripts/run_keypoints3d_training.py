@@ -40,6 +40,12 @@ def train_keypoints3d_model(
     optimizer_config: config.OptimizerConfig,
     training_artifacts_config: config.TrainingArtifactsConfig,
     augmentation_config: config.AugmentationConfig = config.AugmentationConfig(),
+    keypoint_map_alignment_config: config.KeypointMapAlignmentConfig = (
+        config.KeypointMapAlignmentConfig()
+    ),
+    real_keypoint_supervision_config: config.RealKeypointSupervisionConfig = (
+        config.RealKeypointSupervisionConfig()
+    ),
     seed: int = 42,
 ) -> None:
     """Train a 3D keypoint detection model, typically using a pretrained
@@ -77,6 +83,12 @@ def train_keypoints3d_model(
     optimizer_config.save(configs_dir / "optimizer_config.yaml")
     training_artifacts_config.save(configs_dir / "artifacts_config.yaml")
     augmentation_config.save(configs_dir / "augmentation_config.yaml")
+    keypoint_map_alignment_config.save(
+        configs_dir / "keypoint_map_alignment_config.yaml"
+    )
+    real_keypoint_supervision_config.save(
+        configs_dir / "real_keypoint_supervision_config.yaml"
+    )
 
     # Initialize model and loss function
     pose_model = _setup_model(model_architecture_config, model_weights_config)
@@ -98,6 +110,8 @@ def train_keypoints3d_model(
         optimizer_config=optimizer_config,
         artifacts_config=training_artifacts_config,
         augmentation_config=augmentation_config,
+        keypoint_map_alignment_config=keypoint_map_alignment_config,
+        real_keypoint_supervision_config=real_keypoint_supervision_config,
         seed=seed,
     )
 

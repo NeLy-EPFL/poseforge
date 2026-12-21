@@ -280,6 +280,83 @@ class OptimizerConfig(SerializableDataClass):
 
 
 @dataclass(frozen=True)
+class KeypointMapAlignmentConfig(SerializableDataClass):
+    """Silhouette-anchored contrastive alignment on the x-y keypoint MAPS.
+
+    Opt-in output-space regularizer for direct keypoint training on synthetic
+    images. Alongside the supervised synthetic stream it runs an unlabeled REAL
+    stream (atomic batches packed by pack_real_atomic_batches.py, carrying the
+    offline top-k silhouette matches in their labels h5). For each real frame it
+    asks its predicted x-y keypoint map to be MORE similar -- cosine of the
+    per-keypoint spatial probability maps -- to its best silhouette match's
+    ground-truth synthetic pose than to the other (loose) synthetic poses in the
+    batch: an InfoNCE at the output rather than the feature level. X-Y only --
+    silhouette matching is depth-blind, so depth stays supervised on synthetic.
+    The matched synthetic pose is read from a lazily filled bank of synthetic GT
+    keypoints keyed by the same global id as the offline descriptor bank. See
+    poseforge.pose.keypoints3d.keypoint_map_alignment.
+    """
+
+    # Master switch. When False (the default) this config is ignored and
+    # training is the plain supervised keypoint run; the same entrypoint then
+    # needs none of the fields below.
+    enabled: bool = False
+    # Directories (recursively) holding the REAL atomic batches packed by
+    # pack_real_atomic_batches.py (real frames + shape_match_* in the labels h5).
+    real_data_dirs: list[str] = field(default_factory=list)
+    # synthetic_descriptor_bank.npz (Stage A); its row count sets the GT-keypoint
+    # bank size and defines the global ids the real shape_match_* indices use.
+    synthetic_bank_path: str = ""
+    # synthetic_global_id_lookup.json alongside the bank (atomic-batch rel path ->
+    # first global id); threads global ids onto the synthetic training stream so
+    # each synthetic frame can refresh its slot in the GT-keypoint bank.
+    synthetic_global_id_lookup_path: str = ""
+    # Root the synthetic bank was built from (Stage A --input-basedir); synthetic
+    # atomic-batch paths are resolved relative to it to recover their global ids.
+    synthetic_bank_base: str = ""
+    # Real atomic-batch frames consumed per step (one extra real forward per step).
+    real_batch_size: int = 32
+    # Loss multiplier (lambda). Keep small so alignment regularizes rather than
+    # dominating the supervised keypoint objective.
+    weight: float = 0.1
+    # Temperature of the keypoint-map InfoNCE softmax over the candidate poses;
+    # lower -> sharper preference for the single best match.
+    infonce_temperature: float = 0.1
+    # A real frame whose best silhouette-match cosine is below this is treated as
+    # unmatched and sits out the alignment term for that step.
+    min_match_similarity: float = 0.25
+
+
+@dataclass(frozen=True)
+class RealKeypointSupervisionConfig(SerializableDataClass):
+    """Optional few-shot real supervision: a small set of REAL frames with manual
+    keypoint labels, packed as atomic batches, fed as an extra supervised stream
+    (the same Pose2p5DLoss as the synthetic stream, and the same training-time
+    augmentations) cycled every step and up-weighted.
+
+    Designed for a handful of labeled frames (~10): the stream is tiny, so it is
+    re-seen every step and leans on augmentation; hold a couple of frames out for
+    the real evaluation. This is hard target-domain supervision and is
+    complementary to the (soft, unlabeled) keypoint-map alignment term.
+    """
+
+    # Master switch. When False (the default) no real supervised stream is run.
+    enabled: bool = False
+    # Directories (recursively) holding the REAL labeled atomic batches (real
+    # frames + ground-truth keypoint_pos in the labels h5). With only a few
+    # labeled frames, pack them with a small atomic_batch_n_samples.
+    data_dirs: list[str] = field(default_factory=list)
+    # Frames per atomic batch in the real labeled set (set to match how the few
+    # labeled frames were packed; batch_size must be a multiple of this).
+    atomic_batch_n_samples: int = 8
+    # Real labeled frames consumed per step (one extra labeled forward per step).
+    batch_size: int = 8
+    # Loss multiplier for the real supervised term, relative to the synthetic
+    # supervised loss. > 1 up-weights the scarce real labels.
+    weight: float = 1.0
+
+
+@dataclass(frozen=True)
 class TrainingArtifactsConfig(SerializableDataClass):
     # Base directory to save logs and model checkpoints
     output_basedir: str
