@@ -342,14 +342,17 @@ class RealKeypointSupervisionConfig(SerializableDataClass):
 
     # Master switch. When False (the default) no real supervised stream is run.
     enabled: bool = False
-    # Directories (recursively) holding the REAL labeled atomic batches (real
-    # frames + ground-truth keypoint_pos in the labels h5). With only a few
-    # labeled frames, pack them with a small atomic_batch_n_samples.
-    data_dirs: list[str] = field(default_factory=list)
-    # Frames per atomic batch in the real labeled set (set to match how the few
-    # labeled frames were packed; batch_size must be a multiple of this).
-    atomic_batch_n_samples: int = 8
-    # Real labeled frames consumed per step (one extra labeled forward per step).
+    # Path to the keypoint-label npz (frame_names, keypoint_names, coordinates
+    # (n, 32, 2) in image pixels, visible (n, 32) bool). 2D only -- no depth, so
+    # depth is left unsupervised on these frames; occluded (not-visible)
+    # keypoints are excluded from the x-y loss. Frames with no visible keypoint
+    # are skipped.
+    labels_npz_path: str = ""
+    # Directory holding the image files named in the npz. Empty -> the npz's own
+    # parent directory.
+    images_dir: str = ""
+    # Real labeled frames consumed per step (one extra labeled forward per step);
+    # clamped to the number of labeled frames available.
     batch_size: int = 8
     # Loss multiplier for the real supervised term, relative to the synthetic
     # supervised loss. > 1 up-weights the scarce real labels.

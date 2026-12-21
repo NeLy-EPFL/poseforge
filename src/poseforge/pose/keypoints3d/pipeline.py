@@ -371,12 +371,17 @@ class Pose2p5DPipeline:
                     # step and up-weighted. Same augmentations as the synthetic
                     # stream so the scarce labels are seen under varied geometry.
                     if real_supervised_iterator is not None:
-                        real_sup_frames, real_sup_sim = next(real_supervised_iterator)
-                        real_sup_frames, real_sup_sim = atomic_batches_to_simple_batch(
-                            real_sup_frames, real_sup_sim, device=self.device
+                        real_sup_frames, real_sup_keypoint_pos = next(
+                            real_supervised_iterator
+                        )
+                        real_sup_frames = real_sup_frames.to(
+                            self.device, non_blocking=True
+                        )
+                        real_sup_keypoint_pos = real_sup_keypoint_pos.to(
+                            self.device, non_blocking=True
                         )
                         real_sup_keypoints = self._select_predicted_keypoints(
-                            real_sup_sim["keypoint_pos"]
+                            real_sup_keypoint_pos
                         )
                         real_sup_xy = real_sup_keypoints[:, :, :2]
                         real_sup_depth = real_sup_keypoints[:, :, 2]
@@ -811,24 +816,35 @@ class Pose2p5DPipeline:
         real_config: config.RealKeypointSupervisionConfig,
     ) -> "object":
         """Build the (infinitely cycled) few-shot real labeled data loader for
-        the extra supervised term."""
-        _, real_loader = init_atomic_dataset_and_dataloader(
-            data_dirs=real_config.data_dirs,
-            atomic_batch_n_samples=real_config.atomic_batch_n_samples,
-            atomic_batch_n_variants=1,
+        the extra supervised term, over the manually labeled real frames (npz of
+        2D keypoints + image files)."""
+        from poseforge.pose.keypoints3d.real_labeled_keypoints import (
+            RealLabeledKeypointDataset,
+        )
+
+        images_dir = (
+            real_config.images_dir
+            or str(Path(real_config.labels_npz_path).parent)
+        )
+        dataset = RealLabeledKeypointDataset(
+            labels_npz_path=real_config.labels_npz_path,
+            images_dir=images_dir,
             input_image_size=data_config.input_image_size,
-            batch_size=real_config.batch_size,
-            load_keypoint_positions=True,
+        )
+        batch_size = min(real_config.batch_size, len(dataset))
+        real_loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
             shuffle=True,
-            n_workers=data_config.num_workers,
-            n_channels=3,
+            num_workers=0,
             pin_memory=True,
-            drop_last=True,
+            drop_last=False,
         )
         logging.info(
-            "Real supervised stream enabled: %d real labeled atomic batches "
-            "(weight %.3g).",
-            len(real_loader.dataset),
+            "Real supervised stream enabled: %d labeled real frames "
+            "(batch %d, weight %.3g).",
+            len(dataset),
+            batch_size,
             real_config.weight,
         )
         return _cycle(real_loader)

@@ -21,10 +21,10 @@
 # varied geometry/appearance instead of being memorized. Keep a couple of
 # labeled frames out of this set for the real evaluation.
 #
-# PREREQUISITE: pack the labeled real frames as atomic batches (real frames +
-# ground-truth keypoint_pos in the labels h5) under $real_labeled_dir. With only
-# ~10 frames, pack them with a small atomic_batch_n_samples (set it and
-# --real-keypoint-supervision-config.batch-size to match below).
+# The labeled real frames are read directly from a keypoint-label npz (2D
+# coordinates + visibility, canonical 32-keypoint set) plus the image files named
+# in it; no atomic-batch packing is needed. The labels are 2D only, so these
+# frames supervise x-y on the visible keypoints and contribute no depth loss.
 
 echo "Hello from $(hostname)"
 
@@ -37,8 +37,9 @@ ulimit -n "$(ulimit -Hn)"
 ulimit -u "$(ulimit -Hu)"
 
 atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261130E3_oldleg/atomic_batches_912_E3"
-# EDIT: the labeled real atomic batches packed from your ~10 frames.
-real_labeled_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/real_labeled/few_shot_atomic_batches"
+# The manually labeled real frames: a keypoint-label npz; the image files it
+# names must live in the same directory (images-dir defaults to the npz parent).
+real_labels_npz="/work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/few_frame_reference_10frames/trainB_keypoint_labels.npz"
 out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261130E3_oldleg_direct_kpt_realfewshot"
 training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
 
@@ -78,8 +79,7 @@ python -u $training_cli_path \
     --augmentation-config.affine-jitter-enabled \
     --augmentation-config.domain-randomization-enabled \
     --real-keypoint-supervision-config.enabled \
-    --real-keypoint-supervision-config.data-dirs "$real_labeled_dir" \
-    --real-keypoint-supervision-config.atomic-batch-n-samples 8 \
+    --real-keypoint-supervision-config.labels-npz-path "$real_labels_npz" \
     --real-keypoint-supervision-config.batch-size 8 \
     --real-keypoint-supervision-config.weight 2.0 \
     --training-artifacts-config.output-basedir "$out_dir" \
