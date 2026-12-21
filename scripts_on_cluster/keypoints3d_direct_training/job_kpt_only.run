@@ -1,0 +1,81 @@
+#!/bin/bash -l
+
+#SBATCH --job-name direct_kpt_only
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_direct_training/output_%x.log
+
+# Direct keypoint training, "keypoints alone" baseline.
+#
+# This is the supervised-only control for the alignment study: train the keypoint
+# detector directly on the (style-transferred) synthetic atomic batches, from an
+# ImageNet-initialized backbone -- NO contrastive pretraining, NO frozen encoder,
+# NO domain-alignment loss. It isolates how far pure keypoint supervision gets on
+# its own, as the baseline the forthcoming joint keypoints+contrastive-alignment
+# variant will be compared against.
+#
+# Differences from scripts_on_cluster/keypoints3d_training/job.run (two-stage):
+#   - feature extractor is ImageNet (IMAGENET1K_V1), not a contrastive checkpoint
+#   - encoder is NOT frozen (freeze-encoder-n-epochs stays at its default 0)
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+# Using the "_oldleg" set (best-benchmarked style-transfer images). PREREQUISITE:
+# its labels must be FIXED first -- as shipped, image i is paired with the label of
+# a different simulation frame (striding desync), so training on it as-is teaches
+# wrong leg poses. Relabel in place (keeps every *_frames.mp4 byte-identical, only
+# rewrites *_labels.h5 from the strided tree) before launching this job.
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261130E3_oldleg/atomic_batches_912_E3"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261130E3_oldleg_direct_kpt_only"
+training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
+
+echo "Training starting at $(date)"
+
+python -u $training_cli_path \
+    --n-epochs 30 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --training-data-config.train-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 32 \
+    --training-data-config.val-batch-size 32 \
+    --training-data-config.num-workers 8 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 1000 \
+    --training-artifacts-config.validation-interval 1000 \
+    --training-artifacts-config.n-batches-per-validation 150 \
+
+echo "Training ends at $(date)"

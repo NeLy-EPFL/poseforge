@@ -1,0 +1,91 @@
+#!/bin/bash -l
+
+#SBATCH --job-name direct_kpt_realfewshot
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_direct_training/output_%x.log
+
+# Direct keypoint training PLUS few-shot real supervision.
+#
+# Same supervised synthetic training as job_kpt_only.run (ImageNet backbone),
+# PLUS a tiny stream of manually labeled REAL frames fed with the same keypoint
+# loss, cycled every step and up-weighted. This is the simplest, most direct
+# gap-closer: a handful of hard target-domain labels. Augmentation is turned ON
+# (scale crop, affine jitter, domain randomization) so ~10 frames are seen under
+# varied geometry/appearance instead of being memorized. Keep a couple of
+# labeled frames out of this set for the real evaluation.
+#
+# PREREQUISITE: pack the labeled real frames as atomic batches (real frames +
+# ground-truth keypoint_pos in the labels h5) under $real_labeled_dir. With only
+# ~10 frames, pack them with a small atomic_batch_n_samples (set it and
+# --real-keypoint-supervision-config.batch-size to match below).
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261130E3_oldleg/atomic_batches_912_E3"
+# EDIT: the labeled real atomic batches packed from your ~10 frames.
+real_labeled_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/real_labeled/few_shot_atomic_batches"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261130E3_oldleg_direct_kpt_realfewshot"
+training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
+
+echo "Training starting at $(date)"
+
+python -u $training_cli_path \
+    --n-epochs 30 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --training-data-config.train-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 32 \
+    --training-data-config.val-batch-size 32 \
+    --training-data-config.num-workers 8 \
+    --augmentation-config.scale-crop-enabled \
+    --augmentation-config.affine-jitter-enabled \
+    --augmentation-config.domain-randomization-enabled \
+    --real-keypoint-supervision-config.enabled \
+    --real-keypoint-supervision-config.data-dirs "$real_labeled_dir" \
+    --real-keypoint-supervision-config.atomic-batch-n-samples 8 \
+    --real-keypoint-supervision-config.batch-size 8 \
+    --real-keypoint-supervision-config.weight 2.0 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 1000 \
+    --training-artifacts-config.validation-interval 1000 \
+    --training-artifacts-config.n-batches-per-validation 150 \
+
+echo "Training ends at $(date)"

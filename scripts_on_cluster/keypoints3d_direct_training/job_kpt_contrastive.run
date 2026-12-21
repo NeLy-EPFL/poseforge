@@ -1,0 +1,105 @@
+#!/bin/bash -l
+
+#SBATCH --job-name direct_kpt_contrastive
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_direct_training/output_%x.log
+
+# Direct keypoint training WITH silhouette-anchored keypoint-map alignment.
+#
+# Same supervised keypoint training as job_kpt_only.run (ImageNet backbone,
+# synthetic xy + depth supervision), PLUS a single-stage contrastive alignment
+# term on the x-y keypoint MAPS: an unlabeled real stream is fed alongside the
+# synthetic batches, and for each real frame an InfoNCE pulls its predicted
+# keypoint map toward its best offline silhouette match's ground-truth synthetic
+# pose and away from the other synthetic poses in the batch. x-y only (silhouette
+# is depth-blind; depth stays supervised on synthetic). See
+# src/poseforge/pose/keypoints3d/keypoint_map_alignment.py.
+#
+# PREREQUISITE -- offline shape matching (Stage A + Stage B under
+# scripts_on_cluster/shape_cross_domain), producing, FOR THE SAME synthetic tree
+# this job trains on:
+#   - $shape_dir/synthetic_bank/synthetic_descriptor_bank.npz   (sets bank size + global ids)
+#   - $shape_dir/synthetic_bank/synthetic_global_id_lookup.json
+#   - $shape_dir/real_atomic_batches                            (real frames + shape_match_*)
+# CONSISTENCY (critical): the synthetic train-data-dirs below, the
+# --keypoint-map-alignment-config.synthetic-bank-base, and Stage A's
+# --input-basedir must all be the SAME synthetic atomic-batch tree. Otherwise the
+# descriptor-bank global ids do not resolve against the training frames, the
+# GT-keypoint bank never fills, and the alignment term silently contributes zero.
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+# ffmpeg pipe fds accumulate across persistent workers (now two streams); raise limits.
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+# Synthetic atomic batches. MUST equal the Stage A --input-basedir (bank base).
+# Use the SAME tree the offline matching was computed against.
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261130E3_oldleg/atomic_batches_912_E3"
+# Offline shape-matching outputs (Stage A + Stage B).
+shape_dir="/work/upramdya/stimpfli/poseforge/style_transfer/shape_cross_domain"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261130E3_oldleg_direct_kpt_contrastive"
+training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
+
+echo "Training starting at $(date)"
+
+python -u $training_cli_path \
+    --n-epochs 30 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --training-data-config.train-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 32 \
+    --training-data-config.val-batch-size 32 \
+    --training-data-config.num-workers 8 \
+    --keypoint-map-alignment-config.enabled \
+    --keypoint-map-alignment-config.real-data-dirs "$shape_dir/real_atomic_batches" \
+    --keypoint-map-alignment-config.synthetic-bank-path \
+        "$shape_dir/synthetic_bank/synthetic_descriptor_bank.npz" \
+    --keypoint-map-alignment-config.synthetic-global-id-lookup-path \
+        "$shape_dir/synthetic_bank/synthetic_global_id_lookup.json" \
+    --keypoint-map-alignment-config.synthetic-bank-base "$atomic_variants_base_dir" \
+    --keypoint-map-alignment-config.real-batch-size 32 \
+    --keypoint-map-alignment-config.weight 0.1 \
+    --keypoint-map-alignment-config.infonce-temperature 0.1 \
+    --keypoint-map-alignment-config.min-match-similarity 0.25 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 1000 \
+    --training-artifacts-config.validation-interval 1000 \
+    --training-artifacts-config.n-batches-per-validation 150 \
+
+echo "Training ends at $(date)"
