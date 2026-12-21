@@ -2,29 +2,16 @@
 
 # Few-frame-reference style transfer: learn one real fly's texture from a few
 # labelled frames, with keypoint-matched crop pairs.
-# Usage:  sbatch train.run <dataset_name> [body_scale|auto] [variant]
+# Usage:  sbatch train.run <dataset_name> [body_scale]
 #   sbatch train.run few_frame_reference_10frames
 #   sbatch train.run few_frame_reference_1frame 1.15   (frame trial002 2855)
-#   sbatch train.run few_frame_reference_10frames auto large_model
-#   sbatch train.run few_frame_reference_10frames auto discriminator_augmentation
-#
-# Variants (each changes one thing against the baseline, to find what removes the
-# wiggly texture):
-#   baseline                    SinCUT single-image settings: generator width 10,
-#                               discriminator width 8, learning rate 0.002.
-#   large_model                 ~10x the capacity: widths 32 and 32, learning
-#                               rate 0.0002 (0.002 is too aggressive for that size).
-#   discriminator_augmentation  Baseline + DiffAugment (random translation and
-#                               cutout, identical for real and generated crops) on
-#                               the discriminator inputs only, so it cannot
-#                               memorise the few real frames. Generator untouched.
 #
 # Every synthetic crop is sampled on the fly's mask; its real crop is placed on the
 # same anatomy of a labelled frame (--keypoint_matched_crop): same leg, segment and
 # position along it for legs, same offset from the thorax-coxa centroid for the
 # body. A and B share a random left-right flip (CUT's mirror augmentation; flies
 # are bilaterally symmetric) and rotation. Native pixel scale, no curriculum.
-# body_scale (optional): fixed B/A body size; leave empty or "auto" to estimate it. Give the
+# body_scale (optional): fixed B/A body size; leave empty to estimate it. Give the
 # single-frame arm the value the 10-frame run printed, so both arms use one scale.
 #
 # Model: SinCUT settings (StyleGAN2 generator and discriminator, R1 penalty,
@@ -44,22 +31,9 @@
 set -euo pipefail
 
 DATASET_NAME="${1:?usage: sbatch train.run <dataset_name> [body_scale]}"
-BODY_SCALE="${2:-auto}"
-VARIANT="${3:-baseline}"
+BODY_SCALE="${2:-}"
 
-case "$VARIANT" in
-    baseline)
-        VARIANT_ARGS=() ;;
-    large_model)
-        VARIANT_ARGS=(--ngf 32 --ndf 32 --lr 0.0002) ;;
-    discriminator_augmentation)
-        VARIANT_ARGS=(--discriminator_augmentation translation,cutout) ;;
-    *)
-        echo "Unknown variant '$VARIANT' (baseline, large_model, discriminator_augmentation)" >&2
-        exit 1 ;;
-esac
-
-echo "Hello from $(hostname) -- dataset: $DATASET_NAME, variant: $VARIANT"
+echo "Hello from $(hostname) -- dataset: $DATASET_NAME"
 . ~/spack/share/spack/setup-env.sh
 spack load ffmpeg
 conda activate poseforge
@@ -72,9 +46,6 @@ DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/${DATASET_NAME}"
 OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/20261216_fewframesoverfit"
 RUN_ID=$(date +"%Y%m%d_%H%M%S")
 BASE_RUN_NAME="${RUN_ID}_${DATASET_NAME}"
-if [ "$VARIANT" != "baseline" ]; then
-    BASE_RUN_NAME="${BASE_RUN_NAME}_${VARIANT}"
-fi
 CHECKPOINT_DIR="${OUTPUT_BASE}/checkpoints/${BASE_RUN_NAME}"
 LOG_DIR="${OUTPUT_BASE}/logs/${BASE_RUN_NAME}"
 mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "${OUTPUT_BASE}/outputs"
@@ -93,7 +64,7 @@ SAVE_EPOCH_FREQ=5
 NUM_THREADS=16
 
 SCALE_ARGS=()
-if [ -n "$BODY_SCALE" ] && [ "$BODY_SCALE" != "auto" ]; then
+if [ -n "$BODY_SCALE" ]; then
     SCALE_ARGS=(--keypoint_match_body_scale "$BODY_SCALE")
 fi
 
@@ -118,6 +89,5 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --keypoint_matched_crop \
     --keypoint_match_leg_distance "$LEG_DISTANCE" \
     --crop_rotation_deg "$CROP_ROTATION_DEG" \
-    ${SCALE_ARGS[@]:+"${SCALE_ARGS[@]}"} \
-    ${VARIANT_ARGS[@]:+"${VARIANT_ARGS[@]}"}
+    ${SCALE_ARGS[@]:+"${SCALE_ARGS[@]}"}
 echo "Training ends at $(date)"

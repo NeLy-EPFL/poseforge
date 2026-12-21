@@ -65,22 +65,25 @@ sbatch train.run few_frame_reference_10frames
 sbatch train.run few_frame_reference_1frame 1.15
 ```
 
-**5. Texture variants** (against wiggly texture; each changes one thing):
+**5. Texture variants** (against wiggly texture). Same arguments as `train.run`;
+each changes exactly one thing:
 
 ```bash
-sbatch train.run few_frame_reference_10frames auto large_model
-sbatch train.run few_frame_reference_10frames auto discriminator_augmentation
+sbatch train_large_generator.run few_frame_reference_10frames
+sbatch train_discriminator_augmentation.run few_frame_reference_10frames
 ```
 
-- `large_model`: generator and discriminator widths 32 (generator 0.8 M → 7.9 M parameters;
-  learning rate 0.0002) instead of SinCUT's single-image sizes (10 and 8, 0.002). Widths 64 would be 31 M parameters and risk the 24 h limit.
-- `discriminator_augmentation`: DiffAugment (random translation + cutout, the same
-  kind for real and generated crops) on the discriminator inputs only. The
-  generator's inputs and outputs are untouched, so the learned style is still the
-  real fly's; the discriminator just cannot memorise the few real frames.
+- `train_large_generator.run`: generator width 64 instead of SinCUT's 10 (0.8 M →
+  31 M parameters), to test whether the wiggles come from too small a generator.
+  The discriminator keeps width 8, so it gains no capacity to memorise the few real
+  frames, and the learning rate stays 0.002.
+- `train_discriminator_augmentation.run`: DiffAugment (random translation + cut-out
+  square, applied to real and generated crops alike) on the discriminator inputs
+  only. The generator's inputs and outputs are untouched, so the learned style is
+  still the real fly's; the discriminator just cannot memorise the few real frames.
 
-Run them on the 1-frame dataset too (`... few_frame_reference_1frame 1.15 <variant>`)
-once the 10-frame results show which one helps.
+Run them on the 1-frame dataset too (`... few_frame_reference_1frame 1.15`) once the
+10-frame results show which one helps.
 
 ## What to watch
 
