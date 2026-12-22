@@ -385,16 +385,28 @@ class Pose2p5DPipeline:
                         )
                         real_sup_xy = real_sup_keypoints[:, :, :2]
                         real_sup_depth = real_sup_keypoints[:, :, 2]
-                        if scale_crop_aug is not None:
-                            real_sup_frames, real_sup_xy = scale_crop_aug(
-                                real_sup_frames, real_sup_xy
-                            )
-                        if affine_jitter_aug is not None:
-                            real_sup_frames, real_sup_xy = affine_jitter_aug(
-                                real_sup_frames, real_sup_xy
-                            )
-                        if domain_rand_aug is not None:
-                            real_sup_frames = domain_rand_aug(real_sup_frames)
+                        # Augment in fp32, never under autocast. The out-of-bounds
+                        # sentinel (-1e6) that marks invisible keypoints / absent
+                        # depth overflows fp16 to -inf, and the affine rotation
+                        # then mixes +inf and -inf into NaN; a NaN coordinate is
+                        # not caught by the out-of-bounds check (NaN < 0 is False),
+                        # so it is treated as a valid label and poisons the masked
+                        # loss, turning real_supervised_loss into NaN every step.
+                        # The synthetic stream augments outside autocast for the
+                        # same reason; mirror that here.
+                        with torch.amp.autocast(self.device_type, enabled=False):
+                            real_sup_frames = real_sup_frames.float()
+                            real_sup_xy = real_sup_xy.float()
+                            if scale_crop_aug is not None:
+                                real_sup_frames, real_sup_xy = scale_crop_aug(
+                                    real_sup_frames, real_sup_xy
+                                )
+                            if affine_jitter_aug is not None:
+                                real_sup_frames, real_sup_xy = affine_jitter_aug(
+                                    real_sup_frames, real_sup_xy
+                                )
+                            if domain_rand_aug is not None:
+                                real_sup_frames = domain_rand_aug(real_sup_frames)
                         real_sup_pred = self.model(real_sup_frames)
                         real_sup_loss_dict = self.loss_func(
                             real_sup_pred,
