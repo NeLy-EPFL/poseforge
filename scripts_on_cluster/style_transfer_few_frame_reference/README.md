@@ -82,6 +82,12 @@ sbatch train_discriminator_augmentation.run few_frame_reference_10frames
   only. The generator's inputs and outputs are untouched, so the learned style is
   still the real fly's; the discriminator just cannot memorise the few real frames.
 
+- `train_large_generator_edge_loss.run`: the large generator plus the mask-aware
+  background edge loss (`--lambda_edge 1.0`, as in the 2026-06 ablation exp6): any
+  edge the generator draws where the synthetic silhouette says background is
+  penalised, against hallucinated structures around the fly. It does not constrain
+  the inside of the fly.
+
 Run them on the 1-frame dataset too (`... few_frame_reference_1frame 1.15`) once the
 10-frame results show which one helps.
 
