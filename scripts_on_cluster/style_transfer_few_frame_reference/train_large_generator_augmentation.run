@@ -1,16 +1,16 @@
 #!/bin/bash -l
 
-# Variant of train_large_generator.run (generator width 64) plus the mask-aware
-# background edge loss (--lambda_edge, from the 2026-06 ablation exp6/exp9): the
-# generator is penalised for any edge it draws where the synthetic silhouette mask
-# says background, against the large generator's hallucinated structures. Inside
-# the fly the loss does nothing, so texture transfer stays free.
+# Variant of train_large_generator.run (generator width 64) plus DiffAugment on
+# the discriminator inputs (random translation and cut-out square, applied to real
+# and generated crops alike). Tests whether the large generator's hallucinations
+# come from a discriminator that memorised the few real frames and rewards copying
+# their details. The generator is untouched.
 #
 # Few-frame-reference style transfer: learn one real fly's texture from a few
 # labelled frames, with keypoint-matched crop pairs.
-# Usage:  sbatch train_large_generator_edge_loss.run <dataset_name> [body_scale]
-#   sbatch train_large_generator_edge_loss.run few_frame_reference_10frames
-#   sbatch train_large_generator_edge_loss.run few_frame_reference_1frame 1.15   (frame trial002 2855)
+# Usage:  sbatch train_large_generator_augmentation.run <dataset_name> [body_scale]
+#   sbatch train_large_generator_augmentation.run few_frame_reference_10frames
+#   sbatch train_large_generator_augmentation.run few_frame_reference_1frame 1.15   (frame trial002 2855)
 #
 # Every synthetic crop is sampled on the fly's mask; its real crop is placed on the
 # same anatomy of a labelled frame (--keypoint_matched_crop): same leg, segment and
@@ -23,7 +23,7 @@
 # Model: SinCUT settings (StyleGAN2 generator and discriminator, R1 penalty,
 # identity loss) on the unaligned dataset, 128 px crops.
 
-#SBATCH --job-name cut_few_frame_large_generator_edge_loss
+#SBATCH --job-name cut_few_frame_large_generator_augmentation
 #SBATCH --nodes 1
 #SBATCH --ntasks 1
 #SBATCH --cpus-per-task 16
@@ -36,7 +36,7 @@
 
 set -euo pipefail
 
-DATASET_NAME="${1:?usage: sbatch train_large_generator_edge_loss.run <dataset_name> [body_scale]}"
+DATASET_NAME="${1:?usage: sbatch train_large_generator_augmentation.run <dataset_name> [body_scale]}"
 BODY_SCALE="${2:-}"
 
 echo "Hello from $(hostname) -- dataset: $DATASET_NAME"
@@ -51,7 +51,7 @@ DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/${DATASET_NAME}"
 
 OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/few_frame_reference"
 RUN_ID=$(date +"%Y%m%d_%H%M%S")
-BASE_RUN_NAME="${RUN_ID}_${DATASET_NAME}_large_generator_edge_loss"
+BASE_RUN_NAME="${RUN_ID}_${DATASET_NAME}_large_generator_augmentation"
 CHECKPOINT_DIR="${OUTPUT_BASE}/checkpoints/${BASE_RUN_NAME}"
 LOG_DIR="${OUTPUT_BASE}/logs/${BASE_RUN_NAME}"
 mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "${OUTPUT_BASE}/outputs"
@@ -96,6 +96,6 @@ python -u "$TRAINING_SCRIPT_PATH" \
     --keypoint_match_leg_distance "$LEG_DISTANCE" \
     --crop_rotation_deg "$CROP_ROTATION_DEG" \
     --ngf 64 \
-    --lambda_edge 1.0 \
+    --discriminator_augmentation translation,cutout \
     ${SCALE_ARGS[@]:+"${SCALE_ARGS[@]}"}
 echo "Training ends at $(date)"

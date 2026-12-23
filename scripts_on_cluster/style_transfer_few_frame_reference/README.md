@@ -65,12 +65,14 @@ sbatch train.run few_frame_reference_10frames
 sbatch train.run few_frame_reference_1frame 1.15
 ```
 
-**5. Texture variants** (against wiggly texture). Same arguments as `train.run`;
-each changes exactly one thing:
+**5. Texture variants** (against wiggly texture and hallucinations). Same
+arguments as `train.run`:
 
 ```bash
 sbatch train_large_generator.run few_frame_reference_10frames
 sbatch train_discriminator_augmentation.run few_frame_reference_10frames
+sbatch train_large_generator_augmentation.run few_frame_reference_10frames
+sbatch train_large_generator_augmentation_more_patches.run few_frame_reference_10frames
 ```
 
 - `train_large_generator.run`: generator width 64 instead of SinCUT's 10 (0.8 M →
@@ -81,19 +83,12 @@ sbatch train_discriminator_augmentation.run few_frame_reference_10frames
   square, applied to real and generated crops alike) on the discriminator inputs
   only. The generator's inputs and outputs are untouched, so the learned style is
   still the real fly's; the discriminator just cannot memorise the few real frames.
-
-- `train_large_generator_edge_loss.run`: the large generator plus the mask-aware
-  background edge loss (`--lambda_edge 1.0`, as in the 2026-06 ablation exp6): any
-  edge the generator draws where the synthetic silhouette says background is
-  penalised, against hallucinated structures around the fly. It does not constrain
-  the inside of the fly.
-
-- `train_large_generator_edge_loss_augmentation.run`: the edge-loss job plus the
-  discriminator augmentation, in case the hallucinations come from a discriminator
+- `train_large_generator_augmentation.run`: the large generator plus the
+  discriminator augmentation, in case its hallucinations come from a discriminator
   that memorised the real frames.
-- `train_large_generator_edge_loss_augmentation_more_patches.run`: that plus
-  stronger content loss: PatchNCE on 64 locations per crop instead of SinCUT's 1
-  (weight kept at 4; the loss already grows about 4x).
+- `train_large_generator_augmentation_more_patches.run`: that plus stronger
+  content loss: PatchNCE on 64 locations per crop instead of SinCUT's 1 (weight
+  kept at 4; the loss already grows about 4x).
 
 Run them on the 1-frame dataset too (`... few_frame_reference_1frame 1.15`) once the
 10-frame results show which one helps.
