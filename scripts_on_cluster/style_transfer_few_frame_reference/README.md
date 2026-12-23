@@ -88,6 +88,13 @@ sbatch train_discriminator_augmentation.run few_frame_reference_10frames
   penalised, against hallucinated structures around the fly. It does not constrain
   the inside of the fly.
 
+- `train_large_generator_edge_loss_augmentation.run`: the edge-loss job plus the
+  discriminator augmentation, in case the hallucinations come from a discriminator
+  that memorised the real frames.
+- `train_large_generator_edge_loss_augmentation_more_patches.run`: that plus
+  stronger content loss: PatchNCE on 64 locations per crop instead of SinCUT's 1
+  (weight kept at 4; the loss already grows about 4x).
+
 Run them on the 1-frame dataset too (`... few_frame_reference_1frame 1.15`) once the
 10-frame results show which one helps.
 

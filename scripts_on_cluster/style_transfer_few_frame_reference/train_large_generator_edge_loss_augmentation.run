@@ -1,0 +1,102 @@
+#!/bin/bash -l
+
+# Variant of train_large_generator_edge_loss_augmentation.run (generator width 64, background
+# edge loss) plus DiffAugment on the discriminator inputs (random translation and
+# cut-out square, applied to real and generated crops alike). Tests whether the
+# large generator's hallucinations come from a discriminator that memorised the few
+# real frames and rewards copying their details. The generator is untouched.
+#
+# Few-frame-reference style transfer: learn one real fly's texture from a few
+# labelled frames, with keypoint-matched crop pairs.
+# Usage:  sbatch train_large_generator_edge_loss_augmentation.run <dataset_name> [body_scale]
+#   sbatch train_large_generator_edge_loss_augmentation.run few_frame_reference_10frames
+#   sbatch train_large_generator_edge_loss_augmentation.run few_frame_reference_1frame 1.15   (frame trial002 2855)
+#
+# Every synthetic crop is sampled on the fly's mask; its real crop is placed on the
+# same anatomy of a labelled frame (--keypoint_matched_crop): same leg, segment and
+# position along it for legs, same offset from the thorax-coxa centroid for the
+# body. A and B share a random left-right flip (CUT's mirror augmentation; flies
+# are bilaterally symmetric) and rotation. Native pixel scale, no curriculum.
+# body_scale (optional): fixed B/A body size; leave empty to estimate it. Give the
+# single-frame arm the value the 10-frame run printed, so both arms use one scale.
+#
+# Model: SinCUT settings (StyleGAN2 generator and discriminator, R1 penalty,
+# identity loss) on the unaligned dataset, 128 px crops.
+
+#SBATCH --job-name cut_few_frame_large_generator_edge_loss_augmentation
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 92GB
+#SBATCH --time 24:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /work/upramdya/%u/poseforge/style_transfer/few_frame_reference/outputs/%x_%j.out
+
+set -euo pipefail
+
+DATASET_NAME="${1:?usage: sbatch train_large_generator_edge_loss_augmentation.run <dataset_name> [body_scale]}"
+BODY_SCALE="${2:-}"
+
+echo "Hello from $(hostname) -- dataset: $DATASET_NAME"
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
+PROJECT_ROOT="/home/$USER/poseforge"
+TRAINING_SCRIPT_PATH="src/poseforge/style_transfer/scripts/train_cut_model.py"
+DATASET_PATH="$WORK/$USER/poseforge/style_transfer_datasets/nmf/${DATASET_NAME}"
+
+OUTPUT_BASE="$WORK/$USER/poseforge/style_transfer/few_frame_reference"
+RUN_ID=$(date +"%Y%m%d_%H%M%S")
+BASE_RUN_NAME="${RUN_ID}_${DATASET_NAME}_large_generator_edge_loss_augmentation"
+CHECKPOINT_DIR="${OUTPUT_BASE}/checkpoints/${BASE_RUN_NAME}"
+LOG_DIR="${OUTPUT_BASE}/logs/${BASE_RUN_NAME}"
+mkdir -p "$CHECKPOINT_DIR" "$LOG_DIR" "${OUTPUT_BASE}/outputs"
+
+# Crops and matching
+CROP_SIZE=128
+CROP_ROTATION_DEG=10
+PERIPHERY_POWER=1.0          # foreground crop sampling on the synthetic mask
+LEG_DISTANCE=30              # px: closer to a leg segment = matched along the leg
+
+# Schedule (~1 epoch per pass over trainA)
+BATCH_SIZE=16
+N_EPOCHS=60
+N_EPOCHS_DECAY=40
+SAVE_EPOCH_FREQ=5
+NUM_THREADS=16
+
+SCALE_ARGS=()
+if [ -n "$BODY_SCALE" ]; then
+    SCALE_ARGS=(--keypoint_match_body_scale "$BODY_SCALE")
+fi
+
+cd "$PROJECT_ROOT"
+echo "Training starting at $(date)"
+python -u "$TRAINING_SCRIPT_PATH" \
+    --dataroot "$DATASET_PATH" \
+    --name "$BASE_RUN_NAME" \
+    --checkpoints_dir "$CHECKPOINT_DIR" \
+    --tensorboard_log_dir "$LOG_DIR" \
+    --model sincut \
+    --dataset_mode unaligned \
+    --crop_size "$CROP_SIZE" \
+    --batch_size "$BATCH_SIZE" \
+    --n_epochs "$N_EPOCHS" \
+    --n_epochs_decay "$N_EPOCHS_DECAY" \
+    --save_epoch_freq "$SAVE_EPOCH_FREQ" \
+    --num_threads "$NUM_THREADS" \
+    --print_freq 100 \
+    --foreground_crop \
+    --foreground_periphery_power "$PERIPHERY_POWER" \
+    --keypoint_matched_crop \
+    --keypoint_match_leg_distance "$LEG_DISTANCE" \
+    --crop_rotation_deg "$CROP_ROTATION_DEG" \
+    --ngf 64 \
+    --lambda_edge 1.0 \
+    --discriminator_augmentation translation,cutout \
+    ${SCALE_ARGS[@]:+"${SCALE_ARGS[@]}"}
+echo "Training ends at $(date)"
