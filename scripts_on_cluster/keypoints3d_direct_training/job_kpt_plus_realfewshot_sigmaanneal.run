@@ -1,0 +1,106 @@
+#!/bin/bash -l
+
+#SBATCH --job-name direct_kpt_realfewshot_sigmaanneal
+#SBATCH --nodes 1
+#SBATCH --ntasks 1
+#SBATCH --cpus-per-task 16
+#SBATCH --mem 90GB
+#SBATCH --time 72:00:00
+#SBATCH --partition=h100
+#SBATCH --qos=normal
+#SBATCH --gres=gpu:1
+#SBATCH --output /home/%u/poseforge/scripts_on_cluster/keypoints3d_direct_training/output_%x.log
+
+# Direct keypoint training: few-shot real supervision PLUS heatmap-sigma annealing.
+#
+# Identical to job_kpt_plus_realfewshot.run (the current best model: ~5.94 px
+# median on the real test set) EXCEPT that the target-Gaussian sigma is annealed
+# coarse -> fine, the one distinctive ingredient of the historically-best
+# two-stage run (keypoints3d_training/job_affine_sigmaanneal.run). The target
+# Gaussian starts coarse (15 px in image space) and anneals to 4 px (= the
+# production fixed sigma=2.0 at the 912 px / 464-heatmap stride) over the first
+# 50 % of steps, then holds. Coarse-first forces large-context (anatomy-tracing)
+# features before precision refinement; the goal here is to tighten the error
+# tail (the realfewshot winner is ~6 px median but ~22 px mean).
+#
+# The annealed sigma lives on the shared loss, so both the synthetic stream and
+# the ~10-frame real stream get the coarse-to-fine schedule. Everything else
+# (ImageNet backbone, _oldleg synthetic set, the full scale-crop + affine +
+# domain-randomization augmentation, the real labels, and the real-data weight
+# 2.0) is unchanged from job_kpt_plus_realfewshot.run.
+#
+# The labeled real frames are read directly from a keypoint-label npz (2D
+# coordinates + visibility, canonical 32-keypoint set) plus the image files named
+# in it; no atomic-batch packing is needed. The labels are 2D only, so these
+# frames supervise x-y on the visible keypoints and contribute no depth loss.
+
+echo "Hello from $(hostname)"
+
+. ~/spack/share/spack/setup-env.sh
+spack load ffmpeg
+conda activate poseforge
+cd $HOME/poseforge
+
+ulimit -n "$(ulimit -Hn)"
+ulimit -u "$(ulimit -Hu)"
+
+atomic_variants_base_dir="/work/upramdya/stimpfli/poseforge/style_transfer/atomic_batches_nmf_20261130E3_oldleg/atomic_batches_912_E3"
+# The manually labeled real frames: a keypoint-label npz plus the image files it
+# names (here in a trainB/ subdir). The loader matches images by filename stem,
+# so a .jpg name in the npz still resolves to the .png on disk.
+real_labels_npz="/work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/few_frame_reference_10frames/trainB_keypoint_labels.npz"
+real_images_dir="/work/upramdya/stimpfli/poseforge/style_transfer_datasets/nmf/few_frame_reference_10frames/trainB"
+out_dir="/work/upramdya/stimpfli/poseforge/pose_estimation/keypoints3d/output_20261130E3_oldleg_direct_kpt_realfewshot_sigmaanneal"
+training_cli_path="src/poseforge/pose/keypoints3d/scripts/run_keypoints3d_training.py"
+
+echo "Training starting at $(date)"
+
+python -u $training_cli_path \
+    --n-epochs 30 \
+    --model-weights-config.feature-extractor-weights "IMAGENET1K_V1" \
+    --training-data-config.train-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly1_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly2_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial002" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial004" \
+        "$atomic_variants_base_dir/BO_Gal4_fly3_trial005" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial003" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial004" \
+    --training-data-config.val-data-dirs \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial001" \
+        "$atomic_variants_base_dir/BO_Gal4_fly4_trial002" \
+    --training-data-config.input-image-size 912 912 \
+    --training-data-config.atomic-batch-n-samples 32 \
+    --training-data-config.atomic-batch-n-variants 2 \
+    --training-data-config.train-batch-size 32 \
+    --training-data-config.val-batch-size 32 \
+    --training-data-config.num-workers 8 \
+    --augmentation-config.scale-crop-enabled \
+    --augmentation-config.affine-jitter-enabled \
+    --augmentation-config.domain-randomization-enabled \
+    --loss-config.heatmap-sigma-anneal-enabled \
+    --loss-config.heatmap-sigma-start-image-px 15.0 \
+    --loss-config.heatmap-sigma-end-image-px 4.0 \
+    --loss-config.heatmap-sigma-anneal-frac 0.5 \
+    --real-keypoint-supervision-config.enabled \
+    --real-keypoint-supervision-config.labels-npz-path "$real_labels_npz" \
+    --real-keypoint-supervision-config.images-dir "$real_images_dir" \
+    --real-keypoint-supervision-config.batch-size 8 \
+    --real-keypoint-supervision-config.weight 2.0 \
+    --training-artifacts-config.output-basedir "$out_dir" \
+    --training-artifacts-config.logging-interval 10 \
+    --training-artifacts-config.checkpoint-interval 1000 \
+    --training-artifacts-config.validation-interval 1000 \
+    --training-artifacts-config.n-batches-per-validation 150 \
+
+echo "Training ends at $(date)"
